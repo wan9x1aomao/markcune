@@ -21,7 +21,7 @@ import {
 import { toggleStrikethroughCommand } from '@milkdown/kit/preset/gfm';
 import { AllSelection, NodeSelection, Plugin, PluginKey, Selection, TextSelection } from '@milkdown/kit/prose/state';
 import { $prose, callCommand, replaceAll } from '@milkdown/kit/utils';
-import { ghostControls, ghostFeature } from './ai-ghost.js';
+import { ghostControls, ghostFeature, reset as resetGhost } from './ai-ghost.js';
 import { proposalFeature } from './ai-proposal.js';
 import { slashItems } from './ai-skills.js';
 import { createLazy, lazyController } from './lazy.js';
@@ -532,8 +532,6 @@ export async function createRichEditor(options) {
     .use(markdownMarkers)
     .use(linkPaste)
     .use(findPlugin)
-    .use(proposalFeature)
-    .use(ghostFeature)
     .use(imageActions({ onReplace: options.pickImage, onCaption: options.promptCaption }))
     // Draggable column borders: our node view gives the stock plugin the colgroup it expects.
     .use(resizableTable)
@@ -541,12 +539,17 @@ export async function createRichEditor(options) {
     .use(syncHeadingIds)
     .use(syncListOrder)
     .use(changeWatcher(() => options.onChange?.()));
+  if (!readonly) {
+    crepe.editor.use(proposalFeature).use(ghostFeature);
+  }
   // Crepe always installs Milkdown's listener plugin, which serializes the whole document when the
   // editor starts even though nothing listens. Nothing here uses it (changeWatcher replaces it).
   // The two sync plugins are replaced by faster copies (see plugins.js).
   await crepe.editor.remove([listener, syncHeadingIdPlugin, syncListOrderPlugin]);
   await crepe.create();
   if (readonly) crepe.setReadonly(true);
+  // Opening a document populates the editor once; never treat initial content load as user typing.
+  if (!readonly) resetGhost();
 
   const view = crepe.editor.action((ctx) => ctx.get(editorViewCtx));
   const removeBlockPointerDrop = !readonly && document.documentElement.classList.contains('windows')
@@ -588,6 +591,14 @@ export async function createRichEditor(options) {
     /** Completion controls: accept / reject / has / now, or undefined if the feature failed to load. */
     ai: ghostControls(view),
     getMarkdown: () => serialize(view.state.doc),
+    /** O(1) empty check so mountEditor never serializes a huge document just to toggle #empty. */
+    isEmpty: () => {
+      const doc = view.state.doc;
+      if (doc.childCount === 0) return true;
+      if (doc.childCount > 1) return false;
+      const first = doc.firstChild;
+      return Boolean(first && first.type.name === 'paragraph' && first.textContent.trim() === '' && first.childCount <= 1);
+    },
     getWordCount: () => {
       const doc = view.state.doc;
       const hit = wordCounts.get(doc);
@@ -602,7 +613,10 @@ export async function createRichEditor(options) {
     snapshot: () => view.state.doc,
     /** True if the document is the same as when `snapshot` was taken (unchanged parts compare by identity). */
     matches: (snapshot) => !!snapshot && (snapshot === view.state.doc || view.state.doc.eq(snapshot)),
-    setMarkdown: (markdown) => crepe.editor.action(replaceAll(markdown)),
+    setMarkdown: (markdown) => {
+      crepe.editor.action(replaceAll(markdown));
+      if (!readonly) resetGhost();
+    },
     focus: () => view.focus(),
     /** Inserts plain text at the cursor, replacing the selection (voice input lands here). */
     insert(text) {

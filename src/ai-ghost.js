@@ -22,6 +22,7 @@ let token = 0;
 let docVersion = 0;
 let cooldownUntil = 0;
 let composing = false;
+let inFlightKey = '';
 
 /**
  * Whether asking the model about this position is worth a request.
@@ -97,7 +98,7 @@ export function contextOf(view) {
   const before = doc.textBetween(start, $from.pos, '\n');
   const after = doc.textBetween($from.pos, Math.min(doc.content.size, $from.pos + MAX_AFTER), '\n');
   return {
-    enabled: ai.completionOn(),
+    enabled: ai.completionOn() && view.editable !== false,
     empty: selection.empty,
     atEnd: $from.parentOffset === $from.parent.content.size,
     paragraph: $from.parent.type.name === 'paragraph',
@@ -114,14 +115,19 @@ export function contextOf(view) {
 async function ask(view) {
   const context = contextOf(view);
   if (!shouldAsk(context)) return;
-  const mine = ++token;
   const { before, after, pos, version } = context;
+  const requestKey = `${version}:${pos}:${before.slice(-64)}`;
+  if (inFlightKey === requestKey) return;
+  const mine = ++token;
+  inFlightKey = requestKey;
   let text;
   try {
     text = await ai.complete(before, after);
   } catch {
     // A completion that fails is not worth interrupting anyone over; the next pause retries.
     return;
+  } finally {
+    if (inFlightKey === requestKey) inFlightKey = '';
   }
   if (mine !== token) return;
   const line = oneLine(text);
@@ -226,4 +232,5 @@ export function reset() {
   token++;
   suggestion = null;
   cooldownUntil = 0;
+  inFlightKey = '';
 }

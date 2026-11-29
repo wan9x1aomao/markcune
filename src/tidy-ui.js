@@ -7,57 +7,116 @@ import { toast } from './ui.js';
 
 const MAX_CHECK_CHARS = 200_000; // beyond this the button check is skipped to keep typing smooth
 const RETRY_MS = 1500; // a long document means many requests; a busy provider means slow down, not give up
+const DEFAULT_CONCURRENCY = 2;
 
 /** One chunk. Retried once when the provider says it is being asked too often. */
-async function labelChunk(part) {
+async function labelChunk(part, { onRateLimit, signal, callLabel = api.aiLabel } = {}) {
   for (let attempt = 0; ; attempt++) {
+    if (signal?.aborted) throw new Error('已取消');
     try {
-      return await api.aiLabel(part);
+      return await callLabel(part);
     } catch (error) {
-      if (attempt < 1 && /频繁|429/.test(String(error))) {
-        await new Promise((resolve) => setTimeout(resolve, RETRY_MS));
-        continue;
+      if (signal?.aborted) throw new Error('已取消');
+      if (/频繁|429/.test(String(error))) {
+        onRateLimit?.();
+        if (attempt < 1) {
+          await new Promise((resolve) => setTimeout(resolve, RETRY_MS));
+          continue;
+        }
       }
       throw error;
     }
   }
 }
 
-/** Labels for all lines: the model when it is reachable and answers well, the rules otherwise. */
-export async function labelLines(lines, { onProgress } = {}) {
+/**
+ * Labels for all lines: the model when it is reachable and answers well, the rules otherwise.
+ * Runs up to `concurrency` chunks in flight (default 2) and automatically drops to 1 on HTTP 429.
+ */
+export async function labelLines(
+  lines,
+  { onProgress, concurrency = DEFAULT_CONCURRENCY, signal, checkAvailable = api.aiAvailable, callLabel = api.aiLabel } = {},
+) {
   const rules = ruleLabels(lines);
-  const configured = await api.aiAvailable().catch(() => false);
-  if (!configured) return { labels: rules, ai: false, configured: false, failed: 0 };
+  const configured = await checkAvailable().catch(() => false);
+  if (!configured) return { labels: rules, ai: false, configured: false, failed: 0, cancelled: false };
   const labels = [...rules];
   const chunks = chunkLines(lines);
   let failed = 0;
+  let completed = 0;
   let firstError = '';
+  let maxActive = Math.max(1, Math.min(concurrency, chunks.length || 1));
+  let nextIndex = 0;
+  let active = 0;
+
   onProgress?.(0, chunks.length);
-  for (const [index, [from, to]] of chunks.entries()) {
-    const part = lines.slice(from, to);
-    try {
-      const checked = validateLabels(await labelChunk(part), part);
-      if (!checked) throw new Error('标签对不上原文');
-      checked.forEach((label, i) => (labels[from + i] = label));
-    } catch (error) {
-      // This chunk keeps the rule labels; the others still use the service.
-      failed++;
-      firstError ||= String(error);
-    }
-    onProgress?.(index + 1, chunks.length);
+  await new Promise((resolve) => {
+    const pump = () => {
+      if (signal?.aborted) {
+        if (active === 0) resolve();
+        return;
+      }
+      if (nextIndex >= chunks.length && active === 0) {
+        resolve();
+        return;
+      }
+      while (!signal?.aborted && active < maxActive && nextIndex < chunks.length) {
+        const index = nextIndex++;
+        const [from, to] = chunks[index];
+        const part = lines.slice(from, to);
+        active++;
+        labelChunk(part, {
+          signal,
+          callLabel,
+          onRateLimit: () => {
+            maxActive = 1;
+          },
+        })
+          .then((raw) => {
+            if (signal?.aborted) return;
+            const checked = validateLabels(raw, part);
+            if (!checked) throw new Error('标签对不上原文');
+            checked.forEach((label, i) => {
+              labels[from + i] = label;
+            });
+          })
+          .catch((error) => {
+            if (signal?.aborted) return;
+            failed++;
+            firstError ||= String(error);
+          })
+          .finally(() => {
+            active--;
+            if (!signal?.aborted) {
+              completed++;
+              onProgress?.(completed, chunks.length);
+            }
+            pump();
+          });
+      }
+    };
+    pump();
+  });
+
+  if (signal?.aborted) {
+    return { labels: rules, ai: false, configured: true, failed, cancelled: true, error: '已取消', chunks: chunks.length };
   }
-  return { labels, ai: failed < chunks.length, configured: true, failed, error: firstError, chunks: chunks.length };
+  return { labels, ai: failed < chunks.length, configured: true, failed, cancelled: false, error: firstError, chunks: chunks.length };
 }
 
 /** Tidies the document in `editor`. One replace, so one undo brings the old text back. Returns true when it changed the text. */
-export async function tidyDocument(editor, { onProgress } = {}) {
+export async function tidyDocument(editor, { onProgress, signal } = {}) {
   const before = editor.getMarkdown();
   if (!before.trim()) {
     toast('文档是空的');
     return false;
   }
   const lines = splitLines(before);
-  const { labels, ai, configured, failed, error, chunks } = await labelLines(lines, { onProgress });
+  const { labels, ai, configured, failed, cancelled, error, chunks } = await labelLines(lines, { onProgress, signal });
+  if (cancelled || signal?.aborted) {
+    toast('已取消整理');
+    return false;
+  }
   const after = applyLabels(lines, labels);
   // Safety net: markers and blank lines may change, words may not.
   if (!sameWords(before, after)) {
@@ -96,7 +155,9 @@ export function createTidyHint({ button, getEditor, docKey }) {
   const dismissed = new Set();
   let timer;
   let running = false;
+  let abortController = null;
   const go = button.querySelector('.go');
+  const closeBtn = button.querySelector('.close');
 
   const svg = document.createElementNS(NS, 'svg');
   svg.setAttribute('class', 'ring');
@@ -158,10 +219,16 @@ export function createTidyHint({ button, getEditor, docKey }) {
   }
 
   async function run() {
+    if (running) {
+      abortController?.abort();
+      return;
+    }
     const editor = getEditor();
-    if (!editor || running) return;
+    if (!editor) return;
     running = true;
-    go.disabled = true;
+    abortController = new AbortController();
+    if (closeBtn) closeBtn.title = '取消整理';
+    go.title = '点击取消整理';
     // Lock the width at the widest label so the ring keeps its shape while the text changes.
     button.classList.add('busy');
     go.textContent = '整理完成 100%'; // the widest label, measured once
@@ -169,7 +236,7 @@ export function createTidyHint({ button, getEditor, docKey }) {
     fitRing();
     setProgress(0, 1);
     try {
-      const changed = await tidyDocument(editor, { onProgress: setProgress });
+      const changed = await tidyDocument(editor, { onProgress: setProgress, signal: abortController.signal });
       if (changed) {
         // A full lap and a moment to look at it, before the button goes away.
         button.classList.remove('spinning');
@@ -178,10 +245,12 @@ export function createTidyHint({ button, getEditor, docKey }) {
         await wait(HOLD_MS);
       }
     } catch (error) {
-      toast(`整理失败：${error}`);
+      if (!abortController?.signal.aborted) toast(`整理失败：${error}`);
     } finally {
       running = false;
-      go.disabled = false;
+      abortController = null;
+      go.removeAttribute('title');
+      if (closeBtn) closeBtn.title = '本篇不再提示';
       button.classList.remove('busy', 'spinning');
       button.style.removeProperty('min-width');
       go.innerHTML = LABEL;
@@ -196,9 +265,13 @@ export function createTidyHint({ button, getEditor, docKey }) {
   }
 
   go.addEventListener('click', run);
-  button.querySelector('.close').addEventListener('click', () => {
+  closeBtn.addEventListener('click', () => {
+    if (running) {
+      abortController?.abort();
+      return;
+    }
     dismissed.add(docKey());
     hide();
   });
-  return { schedule, run, hide };
+  return { schedule, run, hide, cancel: () => abortController?.abort() };
 }

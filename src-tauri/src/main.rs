@@ -1018,6 +1018,7 @@ fn main() {
             ai::ai_configure,
             ai::ai_complete,
             ai::ai_rewrite,
+            ai::ai_cancel,
             ai::ai_test,
             voice::voice_status,
             voice::voice_configure,

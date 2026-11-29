@@ -49,6 +49,7 @@ export function configFromEnv(env = process.env) {
     host: env.TIDY_HOST || '127.0.0.1',
     token: env.TIDY_TOKEN || '',
     jsonMode: env.TIDY_JSON_MODE !== '0',
+    reasoningEffort: (env.TIDY_REASONING_EFFORT ?? 'off').trim(),
     timeoutMs: Number(env.TIDY_TIMEOUT_MS || 45_000),
   };
 }
@@ -123,6 +124,7 @@ async function callModel(lines, config, strict, fetchImpl) {
     ],
   };
   if (config.jsonMode) payload.response_format = { type: 'json_object' };
+  if (config.reasoningEffort) payload.reasoning_effort = config.reasoningEffort;
 
   const post = async (body) => {
     const response = await fetchImpl(`${config.baseUrl}/chat/completions`, {
@@ -136,9 +138,17 @@ async function callModel(lines, config, strict, fetchImpl) {
   };
 
   let { response, text } = await post(payload);
-  // Some OpenAI-compatible services reject response_format; keep the plain shape as a second try.
+  // Some OpenAI-compatible services reject response_format or reasoning_effort; retry cleanly without them.
+  if (!response.ok && response.status === 400 && /reasoning_effort/i.test(text) && 'reasoning_effort' in payload) {
+    delete payload.reasoning_effort;
+    ({ response, text } = await post(payload));
+  }
   if (!response.ok && response.status === 400 && /response_format/i.test(text) && config.jsonMode) {
     delete payload.response_format;
+    ({ response, text } = await post(payload));
+  }
+  if (!response.ok && response.status === 400 && /reasoning_effort/i.test(text) && 'reasoning_effort' in payload) {
+    delete payload.reasoning_effort;
     ({ response, text } = await post(payload));
   }
   if (!response.ok) throw new Error(`上游返回 ${response.status}：${text.slice(0, 200)}`);

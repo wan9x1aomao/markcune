@@ -653,7 +653,7 @@ try {
     const { skillCommands } = await import('/ai-skills.js');
     return skillCommands(window.__lab.view).map((c) => c.title);
   })()`);
-  check('入口', '命令面板里有 6 条改写命令 + 1 条逐段', commands.length === 7, `${commands.length} 条`);
+  check('入口', '命令面板里有 8 条内置技能 + 自由改写 + 逐段改写', commands.length === 10, `${commands.length} 条`);
 
   const pickOff = await run(`(async () => {
     await window.__t.status({ mode: 'none', hasKey: false });
@@ -707,7 +707,7 @@ try {
     && Math.abs(pillMenu.rect.top - (pillMenu.pill.bottom + 4)) <= 2, JSON.stringify(pillMenu));
   check('菜单', '点开后浮标让位、菜单带标题', pillMenu.pillHidden === true && pillMenu.title === '改写选中文字', JSON.stringify(pillMenu));
   check('菜单', '没有为空勾选档留白', pillMenu.padLeft === '10px', `padding-left=${pillMenu.padLeft}`);
-  check('菜单', '六个技能都在', pillMenu.items?.length === 6 && pillMenu.items[0] === '润色', `${pillMenu.items?.length} 项`);
+  check('菜单', '八个内置技能都在', pillMenu.items?.length === 8 && pillMenu.items[0] === '润色', `${pillMenu.items?.length} 项`);
 
   // The other menu in the app does carry check marks; its gutter has to survive the change above.
   const toggleMenu = await run(`(async () => {
@@ -1162,7 +1162,7 @@ try {
       newText: document.querySelector('.ai-new')?.textContent,
     };
   })()`);
-  check('斜杠', '六个技能都进了斜杠菜单', slashRun.labels.length === 6 && slashRun.labels[0].startsWith('润色'),
+  check('斜杠', '八个内置技能（含提炼摘要与生成标题）都进了斜杠菜单', slashRun.labels.length === 8 && slashRun.labels[0].startsWith('润色'),
     JSON.stringify(slashRun.labels));
   check('斜杠', '命令改的是上一段', slashRun.text === '上一段要改的文字。', JSON.stringify(slashRun.text));
   check('斜杠', '命令文字不留在文档里', !slashRun.md.includes('/润色') && slashRun.newText === '改好的上一段。', slashRun.md);
@@ -2367,6 +2367,243 @@ try {
     Object.values(imageDiscover.found).every(Boolean) && imageDiscover.rows.includes('导出为图片…')
     && imageDiscover.rows.indexOf('导出为图片…') === imageDiscover.rows.indexOf('导出为 PDF…') + 1,
     JSON.stringify(imageDiscover));
+
+  // ============================== J. 流式改写 / 轻量模型 / 思考深度 / 打开不乱发请求 ==============================
+  await fresh();
+  // J1 打开文档与 setMarkdown 不应自动触发续写请求
+  await page.goto(BASE);
+  await page.waitFor('window.__ready === true', 120);
+  await sleep(900);
+  const openCalls = await run(`window.__stub.calls.filter((c) => c[0] === 'ai_complete').length`);
+  await run(`(() => { window.__lab.setDoc('# 新文档\\n\\n打开后不应自动请求续写。\\n'); })()`);
+  await sleep(900);
+  const afterSetDocCalls = await run(`window.__stub.calls.filter((c) => c[0] === 'ai_complete').length`);
+  check('流式与模型', 'J1 打开文档和 setMarkdown 不会自动触发续写请求',
+    openCalls === 0 && afterSetDocCalls === 0,
+    `open=${openCalls} afterSetDoc=${afterSetDocCalls}`);
+
+  // J2 流式改写实时渲染并在结束后转为可采纳建议
+  await fresh();
+  const streamResult = await run(`(async () => {
+    window.__stub.rewriteChunks = ['流式', '输出', '完成。'];
+    window.__lab.select('第二段文字，需要被改写。');
+    window.__lab.propose('润色', '润色');
+    await new Promise((r) => setTimeout(r, 70));
+    const midEl = document.querySelector('.ai-new.ai-streaming');
+    const midText = midEl?.textContent ?? '';
+    await new Promise((r) => setTimeout(r, 220));
+    const finalEl = document.querySelector('.ai-new');
+    const stillStreaming = !!document.querySelector('.ai-new.ai-streaming');
+    const hasAccept = !!document.querySelector('.ai-bar [data-act="accept"]');
+    const reqArg = window.__t.calls('ai_rewrite').pop()?.[1] ?? {};
+    window.__stub.rewriteChunks = null;
+    return { midText, finalText: finalEl?.textContent ?? '', stillStreaming, hasAccept, hasRequestId: Boolean(reqArg.requestId) };
+  })()`);
+  check('流式与模型', 'J2 改写过程实时吐字并显示流式光标，结束后切回采纳栏',
+    streamResult.midText.length > 0 && streamResult.finalText === '流式输出完成。'
+    && !streamResult.stillStreaming && streamResult.hasAccept && streamResult.hasRequestId,
+    JSON.stringify(streamResult));
+
+  // J3 设置面板 QuickAPI 预设、轻量模型与思考深度配置
+  await fresh();
+  const quickConfig = await run(`(async () => {
+    const { openAiSettings } = await import('/ai-settings.js');
+    openAiSettings();
+    const provider = document.querySelector('.ai-provider');
+    provider.value = 'quickapi';
+    provider.dispatchEvent(new Event('change'));
+    const reasoning = document.querySelector('.ai-reasoning');
+    reasoning.value = 'low';
+    const preview = {
+      base: document.querySelector('.ai-base').value,
+      model: document.querySelector('.ai-model').value,
+      fastModel: document.querySelector('.ai-fast-model').value,
+      reasoning: reasoning.value,
+    };
+    document.querySelector('.ai-save').click();
+    await new Promise((r) => setTimeout(r, 80));
+    const saved = window.__t.calls('ai_configure').pop()?.[1] ?? null;
+    document.querySelector('.overlay.ai-overlay')?.remove();
+    return { preview, saved };
+  })()`);
+  check('流式与模型', 'J3 QuickAPI 预设自动填好地址/主模型/轻量模型，且保存 fastModel 与 reasoningEffort',
+    quickConfig.preview.base === 'https://wsmknows.top/quickapi/v1'
+    && quickConfig.preview.model === 'smart'
+    && quickConfig.preview.fastModel === 'fast'
+    && quickConfig.saved?.fastModel === 'fast'
+    && quickConfig.saved?.reasoningEffort === 'low',
+    JSON.stringify(quickConfig));
+
+  // J4 流式生成中途点「停止」/ Esc 真正调用 ai_cancel 中断请求并清理预览，且长文档 (>=200 段) 正常渲染 AI 装饰
+  await fresh();
+  const cancelAndLarge = await run(`(async () => {
+    window.__stub.rewriteChunks = ['\\x60\\x60\\x60markdown\\n第一段', '第二段', '第三段', '第四段\\x60\\x60\\x60'];
+    window.__lab.select('第二段文字，需要被改写。');
+    window.__lab.propose('润色', '润色');
+    await new Promise((r) => setTimeout(r, 65));
+    const midPreview = document.querySelector('.ai-new.ai-streaming')?.textContent ?? '';
+    const cancelBtn = document.querySelector('.ai-bar-busy [data-act="cancel"]');
+    const hadCancelBtn = !!cancelBtn;
+    cancelBtn?.click();
+    await new Promise((r) => setTimeout(r, 120));
+    const cancelledCalls = window.__t.calls('ai_cancel').length;
+    const leftoverDeco = !!document.querySelector('.ai-new');
+    window.__stub.rewriteChunks = null;
+
+    // 210 blocks > LAZY_MIN_BLOCKS (200): verify extraDecorations merges DecorationSet.find() properly
+    const big = Array.from({ length: 210 }, (_, i) => i === 1 ? '目标段落需要被改写。' : '普通段落 ' + i).join('\\n\\n');
+    window.__lab.setDoc(big);
+    await new Promise((r) => setTimeout(r, 120));
+    window.__lab.select('目标段落需要被改写。');
+    window.__lab.propose('润色', '润色');
+    await new Promise((r) => setTimeout(r, 120));
+    const largeDocDeco = document.querySelector('.ai-new')?.textContent ?? '';
+    return { midPreview, hadCancelBtn, cancelledCalls, leftoverDeco, largeDocDeco };
+  })()`);
+  check('流式与模型', 'J4 流式预览自动剥除代码块围栏、点「停止」触发 ai_cancel 中断，且超 200 段长文档正常显示 AI 建议',
+    cancelAndLarge.midPreview === '第一段'
+    && cancelAndLarge.hadCancelBtn
+    && cancelAndLarge.cancelledCalls === 1
+    && !cancelAndLarge.leftoverDeco
+    && cancelAndLarge.largeDocDeco === '改写之后的文字，更短了。',
+    JSON.stringify(cancelAndLarge));
+
+  // J5 默认双通道（免填 Key）与华为云 Gemini 3.8 预设切换 + 启用开关
+  await fresh();
+  const builtinCheck = await run(`(async () => {
+    const { openAiSettings, BUILTIN_AI_BASE, HUAWEI_GEMINI_MODEL } = await import('/ai-settings.js');
+    await window.__t.status({ mode: 'builtin', builtin: true, enabled: true, hasKey: false, baseUrl: BUILTIN_AI_BASE, model: 'smart', fastModel: 'fast' });
+    openAiSettings();
+    const initialProvider = document.querySelector('.ai-provider').value;
+    const provider = document.querySelector('.ai-provider');
+    provider.value = 'huawei-gemini';
+    provider.dispatchEvent(new Event('change'));
+    const gemPreview = {
+      base: document.querySelector('.ai-base').value,
+      model: document.querySelector('.ai-model').value,
+      fastModel: document.querySelector('.ai-fast-model').value,
+      placeholder: document.querySelector('.ai-key').placeholder,
+    };
+    document.querySelector('.ai-save').click();
+    await new Promise((r) => setTimeout(r, 80));
+    const availableWhenBuiltin = (await window.__t.ai()).available();
+    document.querySelector('.overlay.ai-overlay')?.remove();
+
+    // Turning off enabled hides AI even on builtin gateway
+    openAiSettings();
+    document.querySelector('.ai-enabled').checked = false;
+    document.querySelector('.ai-save').click();
+    await new Promise((r) => setTimeout(r, 80));
+    const availableWhenDisabled = (await window.__t.ai()).available();
+    document.querySelector('.overlay.ai-overlay')?.remove();
+    return { initialProvider, gemPreview, expectedModel: HUAWEI_GEMINI_MODEL, availableWhenBuiltin, availableWhenDisabled };
+  })()`);
+  check('流式与模型', 'J5 默认免密双通道与华为云 Gemini 3.8 预设无需 Key 即可用，关闭总开关后停用',
+    builtinCheck.initialProvider === 'builtin-dual'
+    && builtinCheck.gemPreview.model === builtinCheck.expectedModel
+    && builtinCheck.gemPreview.fastModel === builtinCheck.expectedModel
+    && builtinCheck.availableWhenBuiltin === true
+    && builtinCheck.availableWhenDisabled === false,
+    JSON.stringify(builtinCheck));
+
+  // J6 选区菜单内联自由指令输入 + 轻量生成动作（light: true）
+  await fresh();
+  const inlineAndLight = await run(`(async () => {
+    const { openSkillMenu } = await import('/ai-skills.js');
+    window.__t.reset();
+    window.__lab.select('第二段文字，需要被改写。');
+    openSkillMenu(window.__lab.view, 'single', { x: 100, y: 100 });
+    await new Promise((r) => setTimeout(r, 40));
+    const input = document.querySelector('.popup-menu .menu-input');
+    input.value = '扩写成三条要点';
+    input.closest('form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await new Promise((r) => setTimeout(r, 120));
+    const freeCall = window.__t.calls('ai_rewrite').pop()?.[1] ?? null;
+    window.__lab.reject();
+
+    window.__t.reset();
+    window.__lab.select('第二段文字，需要被改写。');
+    openSkillMenu(window.__lab.view, 'single', { x: 100, y: 100 });
+    const summaryBtn = [...document.querySelectorAll('.popup-menu .item')].find((b) => b.textContent.includes('提炼摘要'));
+    summaryBtn?.click();
+    await new Promise((r) => setTimeout(r, 120));
+    const lightCall = window.__t.calls('ai_rewrite').pop()?.[1] ?? null;
+    return { freeInstruction: freeCall?.instruction, freeLight: !!freeCall?.light, lightInstruction: !!lightCall?.instruction, lightFlag: lightCall?.light === true };
+  })()`);
+  check('流式与模型', 'J6 选区菜单支持直接输入临时要求，且「提炼摘要」标记 light: true 走快模型',
+    inlineAndLight.freeInstruction === '扩写成三条要点'
+    && inlineAndLight.freeLight === false
+    && inlineAndLight.lightInstruction === true
+    && inlineAndLight.lightFlag === true,
+    JSON.stringify(inlineAndLight));
+
+  // J7 源码模式（CodeMirror）选区流式改写与采纳/撤销
+  await fresh();
+  const sourceAi = await run(`(async () => {
+    const { createSourceEditor } = await import('/source.js');
+    const { proposeSourceRange } = await import('/ai-source.js');
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const srcEditor = createSourceEditor({ root: host, content: '# 标题\\n\\n源码里的一段话。\\n', scroller: host });
+    try {
+      window.__stub.rewriteChunks = ['源码', '改写结果。'];
+      const text = srcEditor.getMarkdown();
+      const from = text.indexOf('源码里的一段话。');
+      const to = from + '源码里的一段话。'.length;
+      const runPromise = proposeSourceRange(srcEditor.view, from, to, '润色', '润色');
+      await new Promise((r) => setTimeout(r, 60));
+      const streamingText = document.querySelector('.ai-source-preview.ai-streaming')?.textContent ?? '';
+      await runPromise;
+      document.querySelector('.ai-source-card [data-act="accept"]')?.click();
+      const afterAccept = srcEditor.getMarkdown();
+      srcEditor.command('undo');
+      const afterUndo = srcEditor.getMarkdown();
+      window.__stub.rewriteChunks = null;
+      return { streamingText, afterAccept, restored: afterUndo === text };
+    } finally {
+      srcEditor.destroy();
+      host.remove();
+    }
+  })()`);
+  check('流式与模型', 'J7 源码模式支持选区流式预览、采纳替换与一次撤销恢复',
+    sourceAi.streamingText.length > 0
+    && sourceAi.afterAccept.includes('源码改写结果。')
+    && sourceAi.restored === true,
+    JSON.stringify(sourceAi));
+
+  // J8 一键整理支持 2 并发、遇 429 自动降为 1 并发，并支持 AbortSignal 取消
+  const tidyConc = await run(`(async () => {
+    const { labelLines } = await import('/tidy-ui.js');
+    const lines = Array.from({ length: 260 }, (_, i) => i % 60 === 59 ? '' : '普通正文第 ' + i + ' 行内容');
+    let active = 0;
+    let peak = 0;
+    const res = await labelLines(lines, {
+      concurrency: 2,
+      checkAvailable: async () => true,
+      callLabel: async (part) => {
+        active++;
+        peak = Math.max(peak, active);
+        await new Promise((r) => setTimeout(r, 30));
+        active--;
+        return part.map((l) => l.trim() ? 'p' : 'blank');
+      },
+    });
+    const ctrl = new AbortController();
+    const cancelRes = await labelLines(lines, {
+      concurrency: 2,
+      signal: ctrl.signal,
+      checkAvailable: async () => true,
+      callLabel: async (part) => {
+        ctrl.abort();
+        await new Promise((r) => setTimeout(r, 20));
+        return part.map((l) => l.trim() ? 'p' : 'blank');
+      },
+    });
+    return { peak, chunks: res.chunks, ai: res.ai, cancelled: cancelRes.cancelled };
+  })()`);
+  check('流式与模型', 'J8 一键整理分片支持 2 并发加速与中途取消',
+    tidyConc.peak === 2 && tidyConc.chunks >= 3 && tidyConc.ai === true && tidyConc.cancelled === true,
+    JSON.stringify(tidyConc));
 
   // ============================== 汇总 ==============================
   const failed = results.filter((r) => !r.pass);

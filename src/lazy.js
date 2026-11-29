@@ -276,7 +276,7 @@ export function createLazy(scroller) {
             let set = lazyKey.getState(state).decorations ?? null;
             for (const provider of extraDecorations) {
               const more = provider(state);
-              if (more) set = set ? set.add(state.doc, more) : more;
+              if (more) set = set ? set.add(state.doc, Array.isArray(more) ? more : more.find()) : more;
             }
             return set;
           },

@@ -6,6 +6,7 @@ import { ai, onAiChange } from './ai-core.js';
 import { detectDestructiveDeletion } from './autosave-recovery.js';
 import { installReview } from './ai-review.js';
 import { installAiActions, skillCommands } from './ai-skills.js';
+import { installSourceAiActions, sourceSkillCommands } from './ai-source.js';
 import { openAiSettings } from './ai-settings.js';
 import { COMMANDS } from './commands.js';
 import { paletteCommands } from './discovery.js';
@@ -524,9 +525,14 @@ async function mountEditor(content, position) {
   performance.mark('mdpad:mount-serialized');
   app.editor = editor;
   if (typed.pending) app.pending = true;
-  // The AI button only exists in the rich editor: there is no selection to rewrite in source mode.
+  // Selection AI button works in both Rich Mode and Source Mode (CodeMirror).
   app.aiActions?.destroy();
-  app.aiActions = editor.kind === 'rich' ? installAiActions(editor.view) : null;
+  app.aiActions =
+    editor.kind === 'rich'
+      ? installAiActions(editor.view)
+      : editor.kind === 'source'
+        ? installSourceAiActions(editor.view)
+        : null;
   app.review?.();
   app.review = editor.kind === 'rich' ? installReview(editor.view) : null;
   editor.setPosition(position);
@@ -1189,7 +1195,7 @@ function updateEmpty() {
     !app.hasDraftContent &&
     !app.pending &&
     app.editor?.kind === 'rich' &&
-    app.editor.getMarkdown().trim() === '';
+    (app.editor.isEmpty ? app.editor.isEmpty() : app.editor.getMarkdown().trim() === '');
   if (empty) renderEmpty();
   setEmpty(empty);
 }
@@ -1279,8 +1285,9 @@ async function exportDocument() {
     document.body.append(root);
     let preview;
     try {
+      const content = await (app.editor.getMarkdownAsync?.() ?? app.editor.getMarkdown());
       preview = await createRichEditor({
-        ...editorOptions(), root, content: app.editor.getMarkdown(), readonly: true, scroller: root,
+        ...editorOptions(), root, content, readonly: true, scroller: root,
       });
       return preview.view.state.doc;
     } finally {
@@ -1292,7 +1299,8 @@ async function exportDocument() {
   if (app.preview) {
     clearTimeout(previewTimer);
     previewCache.reset();
-    previewCache.apply(app.editor.getMarkdown(), (markdown) => app.preview.setMarkdown(markdown));
+    const content = await (app.editor.getMarkdownAsync?.() ?? app.editor.getMarkdown());
+    previewCache.apply(content, (markdown) => app.preview.setMarkdown(markdown));
   }
   return (app.editor.kind === 'rich' ? app.editor : app.preview).view.state.doc;
 }
@@ -1560,8 +1568,9 @@ function showPalette(mode) {
     mode,
     commands: [
       ...paletteCommands(run),
-      // Rewrite skills live here too, so a keyboard user never needs the floating button.
+      // Rewrite skills live here in both Rich Mode and Source Mode.
       ...(mode === 'all' && ai.available() && app.editor?.kind === 'rich' ? skillCommands(app.editor.view) : []),
+      ...(mode === 'all' && ai.available() && app.editor?.kind === 'source' ? sourceSkillCommands(app.editor.view) : []),
     ],
     recent: app.recentFiles.filter((p) => !samePath(p, app.doc.path)).slice(0, 8).map(fileItem),
     files: async () => {

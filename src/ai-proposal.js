@@ -28,7 +28,14 @@ let barView = null;
 let busyNote = null;
 let nextId = 1;
 let activeId = null;
+let activeStreamCancel = null;
 const listeners = new Set();
+
+function cancelActiveStream() {
+  const cancel = activeStreamCancel;
+  activeStreamCancel = null;
+  cancel?.();
+}
 
 // ---------------------------------------------------------------- state
 
@@ -52,12 +59,12 @@ export function onProposals(fn) {
 }
 
 function emit(view) {
-  const list = proposals(view);
+  const list = proposals(view).filter((p) => !p.streaming);
   for (const fn of listeners) fn(list, view);
 }
 
 function signature(list) {
-  return list.map((p) => `${p.id}:${p.from}:${p.to}`).join('|');
+  return list.map((p) => `${p.id}:${p.from}:${p.to}:${p.streaming ? 's' : 'r'}`).join('|');
 }
 
 /** Positions follow the document; anything whose text changed underneath is dropped. */
@@ -86,6 +93,16 @@ const proposalPlugin = new Plugin({
       if (meta?.clear) return [];
       let next = list;
       if (meta?.remove) next = next.filter((p) => p.id !== meta.remove);
+      if (meta?.replace) {
+        const { id, proposal } = meta.replace;
+        let replaced = false;
+        next = next.map((p) => {
+          if (p.id !== id) return p;
+          replaced = true;
+          return proposal;
+        });
+        if (!replaced) next = next.concat([proposal]);
+      }
       if (meta?.add) next = next.concat(meta.add);
       if (!tr.docChanged || !next.length) return next;
       return next.map((p) => mapProposal(tr, p)).filter(Boolean);
@@ -93,7 +110,11 @@ const proposalPlugin = new Plugin({
   },
   props: {
     handleKeyDown(view, event) {
-      const list = proposals(view);
+      if (event.key === 'Escape' && activeStreamCancel) {
+        cancelActiveStream();
+        return true;
+      }
+      const list = proposals(view).filter((p) => !p.streaming);
       if (!list.length) return false;
       if (event.key === 'Escape') {
         reject(view, targetOf(view, list).id);
@@ -110,10 +131,10 @@ const proposalPlugin = new Plugin({
     update(view, previous) {
       const list = proposals(view);
       const before = listOf(previous);
-      if (panelBar && !list.some((p) => p.id === barFor)) hideBar();
+      if (panelBar && barFor && !list.some((p) => p.id === barFor)) hideBar();
       else if (panelBar && view.state.doc !== previous.doc) place(barAt);
       if (signature(list) !== signature(before)) {
-        if (activeId && !list.some((p) => p.id === activeId)) activeId = null;
+        if (activeId && !list.some((p) => p.id === activeId && !p.streaming)) activeId = null;
         emit(view);
         syncBar(view);
       }
@@ -134,12 +155,22 @@ function targetOf(view, list) {
 
 // ---------------------------------------------------------------- rendering
 
-function newTextElement(text, block, id) {
-  const span = document.createElement('span');
-  span.className = block ? 'ai-new ai-new-block' : 'ai-new';
-  // Marks the widget in the DOM so the bar can be placed under the whole replacement, not just the
-  // range it replaces: a longer rewrite wraps over lines the old range knows nothing about.
-  span.dataset.proposal = String(id);
+function cleanStreamPreview(raw) {
+  let s = String(raw ?? '').trimStart();
+  if (s.startsWith('```')) {
+    const nl = s.indexOf('\n');
+    if (nl === -1) return '';
+    if (nl <= 19 && !s.slice(3, nl).includes(' ')) s = s.slice(nl + 1);
+  }
+  const trimmedEnd = s.trimEnd();
+  if (trimmedEnd.endsWith('```')) {
+    s = trimmedEnd.slice(0, -3).trimEnd();
+  }
+  return s;
+}
+
+function fillNewTextElement(span, text, block) {
+  span.replaceChildren();
   const lines = block ? text.split('\n') : [text];
   if (lines.length > 1) {
     for (const line of lines) {
@@ -151,6 +182,15 @@ function newTextElement(text, block, id) {
   } else {
     span.textContent = text;
   }
+}
+
+function newTextElement(text, block, id, streaming = false) {
+  const span = document.createElement('span');
+  span.className = (block ? 'ai-new ai-new-block' : 'ai-new') + (streaming ? ' ai-streaming' : '');
+  // Marks the widget in the DOM so the bar can be placed under the whole replacement, not just the
+  // range it replaces: a longer rewrite wraps over lines the old range knows nothing about.
+  span.dataset.proposal = String(id);
+  fillNewTextElement(span, text, block);
   return span;
 }
 
@@ -178,9 +218,9 @@ export function proposalDecorations(state) {
     // block decoration would run across the new text as well.
     const at = Math.min(proposal.blocks?.length ? proposal.blocks.at(-1).to : proposal.to, state.doc.content.size);
     decorations.push(
-      Decoration.widget(at, () => newTextElement(proposal.text, proposal.block, proposal.id), {
+      Decoration.widget(at, () => newTextElement(proposal.text, proposal.block, proposal.id, proposal.streaming), {
         side: 1,
-        key: `ai-new-${proposal.id}`,
+        key: `ai-new-${proposal.id}-${proposal.streaming ? 'stream' : 'final'}`,
       }),
     );
   }
@@ -213,6 +253,10 @@ let batching = false;
 function syncBar(view) {
   if (batching) return;
   const list = proposals(view);
+  if (list.some((p) => p.streaming)) {
+    setPending(true);
+    return;
+  }
   if (list.length === 1) {
     if (list[0].id !== barFor) showBar(view, list[0]);
   } else if (barFor) {
@@ -357,12 +401,29 @@ function buttons() {
   return wrap;
 }
 
-function showBusy(view, pos, note) {
+function showBusy(view, pos, note, onCancel) {
   hideBar();
   panelBar = document.createElement('div');
   panelBar.className = 'ai-bar ai-bar-busy';
   busyNote = text('ai-bar-note', note);
   panelBar.append(tag('AI'), busyNote);
+  if (typeof onCancel === 'function') {
+    const actions = document.createElement('span');
+    actions.className = 'ai-bar-actions';
+    const stop = document.createElement('button');
+    stop.type = 'button';
+    stop.dataset.act = 'cancel';
+    stop.textContent = '停止';
+    const kbd = document.createElement('kbd');
+    kbd.textContent = 'esc';
+    stop.appendChild(kbd);
+    actions.appendChild(stop);
+    panelBar.appendChild(actions);
+    panelBar.addEventListener('mousedown', (event) => event.preventDefault());
+    panelBar.addEventListener('click', (event) => {
+      if (event.target.closest('button')?.dataset.act === 'cancel') onCancel();
+    });
+  }
   document.body.appendChild(panelBar);
   setPending(true);
   position(view, pos);
@@ -394,9 +455,9 @@ function showBar(view, proposal) {
     if (act === 'accept') accept(view, proposal.id);
     else if (act === 'reject') reject(view, proposal.id);
     else if (act === 'retry') {
-      const { from, to, source, instruction, label, split } = proposal;
+      const { from, to, source, instruction, label, split, light } = proposal;
       remove(view, proposal.id);
-      run(view, { from, to, source, instruction, label, split });
+      run(view, { from, to, source, instruction, label, split, light });
     }
   });
 }
@@ -489,7 +550,7 @@ function atBlockEnd(view, pos) {
 
 // ---------------------------------------------------------------- asking
 
-async function run(view, { from, to, source, instruction, label, split }) {
+async function run(view, { from, to, source, instruction, label, split, light = false }) {
   const { hits, reason } = scanBlocks(view.state.doc, from, to);
   if (reason) {
     toast(reason);
@@ -504,51 +565,146 @@ async function run(view, { from, to, source, instruction, label, split }) {
   // same thing 「逐段改写」 does, just picked for the user rather than by them.
   if (hits.length > 1 && hits.some((hit) => hit.nested)) {
     hideBar();
-    return proposeEach(view, instruction, label, { from, to });
+    return proposeEach(view, instruction, label, { from, to, light });
   }
   const multi = hits.length > 1;
-  showBusy(view, from, multi ? '正在改写整段…' : '正在改写…');
+  const blocks = multi ? hits.map((hit) => ({ from: hit.pos, to: hit.pos + hit.node.nodeSize })) : null;
+  const atEnd = atBlockEnd(view, to);
+  const streamId = `p${nextId++}`;
+  const controller = new AbortController();
+  cancelActiveStream();
+
+  let cancelled = false;
+  let mounted = false;
+  let streamProposal = null;
+  let latestText = '';
+  let raf = 0;
+
+  const paintStream = () => {
+    raf = 0;
+    if (cancelled) return;
+    const span = view.dom.querySelector(`[data-proposal="${streamId}"]`);
+    if (!span) return;
+    const useBlock = multi || wantsBlock(latestText, source, atEnd);
+    if (useBlock) span.classList.add('ai-new-block');
+    fillNewTextElement(span, latestText, useBlock);
+    if (panelBar) place(to);
+  };
+
+  activeStreamCancel = () => {
+    if (cancelled) return;
+    cancelled = true;
+    controller.abort();
+    cancelAnimationFrame(raf);
+    raf = 0;
+    if (mounted) remove(view, streamId);
+    hideBar();
+  };
+  showBusy(view, from, multi ? '正在改写整段…' : '正在改写…', cancelActiveStream);
+
   let result;
   try {
-    result = await ai.rewrite(source, instruction);
+    result = await ai.rewrite(source, instruction, {
+      light,
+      signal: controller.signal,
+      onChunk: (_delta, fullText) => {
+        if (cancelled) return;
+        const preview = cleanStreamPreview(fullText);
+        if (!preview) return;
+        if (view.state.doc.textBetween(from, to, '\n') !== source) {
+          cancelActiveStream();
+          return;
+        }
+        latestText = preview;
+        const useBlock = multi ? true : wantsBlock(latestText, source, atEnd);
+        if (streamProposal) {
+          // Keep plugin state in sync so any mid-stream decoration rebuild renders all arrived text.
+          streamProposal.text = latestText;
+          streamProposal.block = useBlock;
+        }
+        if (!mounted) {
+          mounted = true;
+          barAt = to;
+          setBusyNote(multi ? '正在生成整段…' : '正在生成…');
+          streamProposal = {
+            id: streamId,
+            from,
+            to,
+            source,
+            instruction,
+            label,
+            text: latestText,
+            block: useBlock,
+            blocks,
+            split: Boolean(split),
+            light: Boolean(light),
+            streaming: true,
+          };
+          add(view, streamProposal);
+          requestAnimationFrame(() => place(to));
+        } else if (!raf) {
+          raf = requestAnimationFrame(paintStream);
+        }
+      },
+    });
   } catch (error) {
+    cancelAnimationFrame(raf);
+    activeStreamCancel = null;
+    if (cancelled) return;
+    if (mounted) remove(view, streamId);
     hideBar();
     toast(String(error?.message ?? error));
     return;
   }
+  cancelAnimationFrame(raf);
+  activeStreamCancel = null;
+  if (cancelled) {
+    if (mounted) remove(view, streamId);
+    hideBar();
+    return;
+  }
   if (!result.trim()) {
+    if (mounted) remove(view, streamId);
     hideBar();
     toast('AI 没有给出改写结果');
     return;
   }
   if (result.trim() === source.trim()) {
+    if (mounted) remove(view, streamId);
     hideBar();
     toast('AI 认为这里不用改');
     return;
   }
   if (view.state.doc.textBetween(from, to, '\n') !== source) {
+    if (mounted) remove(view, streamId);
     hideBar();
     toast('文档已经变了，请重新选中');
     return;
   }
   const proposal = {
-    id: `p${nextId++}`,
+    id: streamId,
     from,
     to,
     source,
     instruction,
     label,
     text: result.trim(),
-    block: multi ? true : wantsBlock(result.trim(), source, atBlockEnd(view, to)),
+    block: multi ? true : wantsBlock(result.trim(), source, atEnd),
     // One range per block: a node decoration has to cover exactly one node, so a section is marked
     // block by block rather than with a single span over all of them.
-    blocks: multi ? hits.map((hit) => ({ from: hit.pos, to: hit.pos + hit.node.nodeSize })) : null,
+    blocks,
     split: Boolean(split),
+    light: Boolean(light),
+    streaming: false,
   };
   hideBar();
-  view.dispatch(view.state.tr.setMeta(proposalKey, { add: [proposal] }));
+  if (mounted) {
+    view.dispatch(view.state.tr.setMeta(proposalKey, { replace: { id: streamId, proposal } }));
+  } else {
+    view.dispatch(view.state.tr.setMeta(proposalKey, { add: [proposal] }));
+  }
   // One proposal gets the bar (shown by the state update); several are settled in the review list.
-  if (proposals(view).length > 1) focusProposal(view, proposal.id);
+  if (proposals(view).filter((p) => !p.streaming).length > 1) focusProposal(view, proposal.id);
 }
 
 /** Adds a proposal without asking the model; used by the batch. */
@@ -564,7 +720,7 @@ function remove(view, id) {
  * Rewrites an explicit range. The selection is the normal entry; the slash command and the batch
  * call this with a range they computed themselves.
  */
-export function proposeRange(view, from, to, instruction, label) {
+export function proposeRange(view, from, to, instruction, label, options = {}) {
   if (from === to) {
     toast('先选中要改的文字');
     return;
@@ -579,7 +735,7 @@ export function proposeRange(view, from, to, instruction, label) {
     toast(reason || FALLBACK);
     return;
   }
-  run(view, { from, to, source, instruction, label, split: false });
+  run(view, { from, to, source, instruction, label, split: false, light: Boolean(options.light) });
 }
 
 /**
@@ -587,9 +743,9 @@ export function proposeRange(view, from, to, instruction, label) {
  * `instruction` is the sentence sent to the model, e.g. 「把这段话改得更简洁」; `label` is the short
  * name the user picked, and the only one of the two that is ever shown.
  */
-export function propose(view, instruction, label) {
+export function propose(view, instruction, label, options = {}) {
   const { from, to } = view.state.selection;
-  proposeRange(view, from, to, instruction, label);
+  proposeRange(view, from, to, instruction, label, options);
 }
 
 /**
@@ -598,7 +754,7 @@ export function propose(view, instruction, label) {
  * The slash menu only opens while a block starts with `/` and the caret is at its end, so the block
  * itself holds nothing but the command. The paragraph the user just wrote is the one before it.
  */
-export function proposePrevious(view, instruction, label) {
+export function proposePrevious(view, instruction, label, options = {}) {
   const { $from } = view.state.selection;
   if (!$from.parent.isTextblock) {
     toast('把命令单独放在一段里');
@@ -625,15 +781,16 @@ export function proposePrevious(view, instruction, label) {
   // The command has done its job; remove it in the same breath.
   const tr = view.state.tr.delete(start, start + $from.parent.content.size);
   view.dispatch(tr);
-  run(view, { from, to, source: block.textContent, instruction, label, split: false });
+  run(view, { from, to, source: block.textContent, instruction, label, split: false, light: Boolean(options.light) });
 }
 
 /**
- * One request per paragraph, then a review list. Used for 「逐段改写」: a long section is easier to
- * judge paragraph by paragraph than as one wall of new text.
+ * Up to two concurrent streaming requests across selected paragraphs, stepping down to 1 on HTTP 429,
+ * then settling in the review list.
  */
 export async function proposeEach(view, instruction, label, range) {
   const { from, to } = range ?? view.state.selection;
+  const light = Boolean(range?.light);
   if (from === to) {
     toast('先选中要改的文字');
     return;
@@ -648,7 +805,7 @@ export async function proposeEach(view, instruction, label, range) {
     return;
   }
   if (hits.length < 2) {
-    proposeRange(view, from, to, instruction, label);
+    proposeRange(view, from, to, instruction, label, { light });
     return;
   }
   const parts = hits
@@ -664,52 +821,158 @@ export async function proposeEach(view, instruction, label, range) {
   }
 
   const doc = view.state.doc;
+  const controller = new AbortController();
+  cancelActiveStream();
   batching = true;
-  showBusy(view, from, `正在逐段改写 0/${parts.length}…`);
+  let cancelled = false;
+  const activeMountedIds = new Set();
+  activeStreamCancel = () => {
+    if (cancelled) return;
+    cancelled = true;
+    controller.abort();
+    for (const id of activeMountedIds) remove(view, id);
+    activeMountedIds.clear();
+  };
+  showBusy(view, from, `正在逐段改写 0/${parts.length}…`, cancelActiveStream);
   let done = 0;
+  let settledCount = 0;
   let failed = 0;
   let same = 0;
   let firstError = '';
   let stopped = false;
+  let maxConcurrent = Math.min(2, parts.length);
+  let nextIdx = 0;
+  let inFlight = 0;
+
   try {
-    for (const [index, part] of parts.entries()) {
-      setBusyNote(`正在逐段改写 ${index + 1}/${parts.length}…`);
-      let result = '';
-      try {
-        result = await ai.rewrite(part.source, instruction);
-      } catch (error) {
-        failed++;
-        firstError ||= String(error?.message ?? error);
-        continue;
-      }
-      // The user kept editing while we waited: every position we hold is now wrong.
-      if (view.state.doc !== doc) {
-        stopped = true;
-        break;
-      }
-      if (!result.trim() || result.trim() === part.source.trim()) {
-        same++;
-        continue;
-      }
-      add(view, {
-        id: `p${nextId++}`,
-        from: part.from,
-        to: part.to,
-        source: part.source,
-        instruction,
-        label,
-        text: result.trim(),
-        block: true,
-        blocks: null,
-        split: true,
-      });
-      done++;
-    }
+    await new Promise((resolve) => {
+      const pump = () => {
+        if (cancelled || stopped) {
+          if (inFlight === 0) resolve();
+          return;
+        }
+        if (nextIdx >= parts.length && inFlight === 0) {
+          resolve();
+          return;
+        }
+        while (!cancelled && !stopped && inFlight < maxConcurrent && nextIdx < parts.length) {
+          const part = parts[nextIdx++];
+          const partId = `p${nextId++}`;
+          inFlight++;
+          setBusyNote(`正在逐段改写 ${Math.min(settledCount + inFlight, parts.length)}/${parts.length}…`);
+
+          let mounted = false;
+          let streamProposal = null;
+          let latest = '';
+          let raf = 0;
+          const paintPart = () => {
+            raf = 0;
+            if (cancelled) return;
+            const span = view.dom.querySelector(`[data-proposal="${partId}"]`);
+            if (span) fillNewTextElement(span, latest, true);
+          };
+
+          ai.rewrite(part.source, instruction, {
+            light,
+            signal: controller.signal,
+            onChunk: (_delta, fullText) => {
+              if (cancelled || stopped || view.state.doc !== doc) return;
+              const preview = cleanStreamPreview(fullText);
+              if (!preview) return;
+              latest = preview;
+              if (streamProposal) streamProposal.text = latest;
+              if (!mounted) {
+                mounted = true;
+                activeMountedIds.add(partId);
+                streamProposal = {
+                  id: partId,
+                  from: part.from,
+                  to: part.to,
+                  source: part.source,
+                  instruction,
+                  label,
+                  text: latest,
+                  block: true,
+                  blocks: null,
+                  split: true,
+                  light,
+                  streaming: true,
+                };
+                add(view, streamProposal);
+              } else if (!raf) {
+                raf = requestAnimationFrame(paintPart);
+              }
+            },
+          })
+            .then((result) => {
+              cancelAnimationFrame(raf);
+              activeMountedIds.delete(partId);
+              if (cancelled) {
+                if (mounted) remove(view, partId);
+                return;
+              }
+              if (view.state.doc !== doc) {
+                if (mounted) remove(view, partId);
+                stopped = true;
+                return;
+              }
+              if (!result.trim() || result.trim() === part.source.trim()) {
+                if (mounted) remove(view, partId);
+                same++;
+                return;
+              }
+              const finalized = {
+                id: partId,
+                from: part.from,
+                to: part.to,
+                source: part.source,
+                instruction,
+                label,
+                text: result.trim(),
+                block: true,
+                blocks: null,
+                split: true,
+                light,
+                streaming: false,
+              };
+              if (mounted) {
+                view.dispatch(view.state.tr.setMeta(proposalKey, { replace: { id: partId, proposal: finalized } }));
+              } else {
+                add(view, finalized);
+              }
+              done++;
+            })
+            .catch((error) => {
+              cancelAnimationFrame(raf);
+              activeMountedIds.delete(partId);
+              if (mounted) remove(view, partId);
+              if (cancelled) return;
+              if (/频繁|429/.test(String(error))) maxConcurrent = 1;
+              failed++;
+              firstError ||= String(error?.message ?? error);
+            })
+            .finally(() => {
+              inFlight--;
+              settledCount++;
+              if (!cancelled && !stopped && settledCount < parts.length) {
+                setBusyNote(`正在逐段改写 ${Math.min(settledCount + inFlight, parts.length)}/${parts.length}…`);
+              }
+              pump();
+            });
+        }
+      };
+      pump();
+    });
   } finally {
+    activeStreamCancel = null;
     batching = false;
   }
   hideBar();
   syncBar(view);
+  if (cancelled) {
+    if (done) toast(`已停止逐段改写，保留前 ${done} 段建议`);
+    return;
+  }
   if (stopped) {
     toast('文档在改写期间被修改，已停止逐段改写');
     return;
@@ -768,7 +1031,7 @@ function applyTo(tr, schema, proposal) {
 
 /** Accepts one proposal. Returns false when there is nothing to accept. */
 export function accept(view, id) {
-  const list = proposals(view);
+  const list = proposals(view).filter((p) => !p.streaming);
   const proposal = id ? list.find((p) => p.id === id) : targetOf(view, list);
   if (!proposal) return false;
   // The text under the proposal must still be the text it was written for.
@@ -800,7 +1063,7 @@ export function reject(view, id) {
  * to be applied never move. One undo takes the whole batch back.
  */
 export function acceptAll(view) {
-  const list = proposals(view);
+  const list = proposals(view).filter((p) => !p.streaming);
   if (!list.length) return 0;
   const tr = view.state.tr;
   let applied = 0;
@@ -824,6 +1087,7 @@ export function rejectAll(view) {
 
 /** Drops every proposal without touching the document. */
 export function clear(view) {
+  cancelActiveStream();
   hideBar();
   if (view && proposals(view).length) view.dispatch(view.state.tr.setMeta(proposalKey, { clear: true }));
 }

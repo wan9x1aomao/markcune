@@ -11,17 +11,23 @@
 //! Tidy follows the same order (`ai_available` / `ai_label`): a key the user configured classifies
 //! the lines directly, and the gateway is the team-wide alternative. Without either, tidy is rules only.
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tauri::AppHandle;
+use tauri::{AppHandle, Emitter, WebviewWindow};
 
 use crate::state::app_state;
 use crate::store::Store;
 
-const DEFAULT_BASE: &str = "https://api.deepseek.com/v1";
-const DEFAULT_MODEL: &str = "deepseek-chat";
+const DEFAULT_BASE: &str = "https://wsmknows.top/markcune-ai/v1";
+const DEFAULT_MODEL: &str = "smart";
+const DEFAULT_FAST_MODEL: &str = "fast";
+const BUILTIN_GEMINI_MODEL: &str = "gemini-3.8-flash-c-pg";
+const BUILTIN_PUBLIC_TOKEN: &str = "mc-public-v1";
+const QUICKAPI_DIRECT_BASE: &str = "https://wsmknows.top/quickapi/v1";
 
 /// Kept small on purpose: a completion that reads more than this is guessing.
 const MAX_BEFORE: usize = 2_000;
@@ -33,12 +39,18 @@ const MAX_INSTRUCTION: usize = 400;
 const TIMEOUT_COMPLETE: u64 = 8;
 const TIMEOUT_REWRITE: u64 = 45;
 
+const KEY_ENABLED: &str = "ai.enabled";
+const KEY_DEVICE_ID: &str = "ai.deviceId";
 const KEY_BASE: &str = "ai.baseUrl";
 const KEY_MODEL: &str = "ai.model";
+const KEY_FAST_MODEL: &str = "ai.fastModel";
+const KEY_REASONING_EFFORT: &str = "ai.reasoningEffort";
 // 也在 `store::SECRET_SETTINGS` 里：window_init 回给页面之前会把它滤掉，别只改这一处。
 const KEY_SECRET: &str = "ai.apiKey";
 const KEY_COMPLETION: &str = "ai.completion";
 const KEY_CUSTOM: &str = "ai.custom";
+
+const VALID_REASONING_EFFORTS: [&str; 4] = ["off", "low", "medium", "high"];
 
 /// The user's own rewrites. A handful is plenty: more of them turns a menu into a list.
 const MAX_CUSTOM: usize = 3;
@@ -101,12 +113,77 @@ fn custom_skills(app: &AppHandle) -> Vec<CustomSkill> {
     serde_json::from_value::<Vec<CustomSkill>>(raw).map(|list| sanitize_custom(&list)).unwrap_or_default()
 }
 
-/// A provider the user configured. Present only when a key is set.
+fn sanitize_reasoning_effort(raw: &str) -> Option<String> {
+    let clean = raw.trim().to_ascii_lowercase();
+    VALID_REASONING_EFFORTS.contains(&clean.as_str()).then_some(clean)
+}
+
+/// A provider target: either user-configured BYOK or the built-in Huawei Cloud dual gateway.
 #[derive(Clone)]
 struct Target {
     base: String,
     model: String,
+    fast_model: Option<String>,
+    reasoning_effort: Option<String>,
     key: String,
+    fallback: Option<Box<Target>>,
+}
+
+impl Target {
+    /// Lightweight tasks (inline completion, tidy line classification, short summary/title) prefer `fast_model`.
+    fn light_model(&self) -> &str {
+        self.fast_model.as_deref().unwrap_or(&self.model)
+    }
+
+    /// Lightweight tasks never burn low/medium/high thinking budget; only explicit `"off"` is forwarded.
+    fn light_reasoning_effort(&self) -> Option<&str> {
+        match self.reasoning_effort.as_deref() {
+            Some("off") => Some("off"),
+            _ => None,
+        }
+    }
+}
+
+fn is_builtin_base(base: &str) -> bool {
+    base.trim().trim_end_matches('/').eq_ignore_ascii_case(DEFAULT_BASE)
+}
+
+fn is_quickapi_direct_base(base: &str) -> bool {
+    base.trim().trim_end_matches('/').eq_ignore_ascii_case(QUICKAPI_DIRECT_BASE)
+}
+
+fn ai_enabled(app: &AppHandle) -> bool {
+    let state = app_state(app);
+    let store = state.store.lock().unwrap();
+    store.settings.get(KEY_ENABLED).and_then(Value::as_bool).unwrap_or(true)
+}
+
+/// Stable anonymous device identifier used only for built-in gateway daily quota accounting.
+fn device_id(app: &AppHandle) -> String {
+    if let Some(existing) = setting(app, KEY_DEVICE_ID) {
+        return existing;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let generated = format!("mc-{:x}-{:x}", nanos, std::process::id());
+    let state = app_state(app);
+    let mut store = state.store.lock().unwrap();
+    store.settings.insert(KEY_DEVICE_ID.to_string(), json!(generated));
+    store.save();
+    generated
+}
+
+fn builtin_gemini_fallback(app: &AppHandle) -> Target {
+    Target {
+        base: DEFAULT_BASE.into(),
+        model: BUILTIN_GEMINI_MODEL.into(),
+        fast_model: Some(BUILTIN_GEMINI_MODEL.into()),
+        reasoning_effort: None,
+        key: format!("{BUILTIN_PUBLIC_TOKEN}:{}", device_id(app)),
+        fallback: None,
+    }
 }
 
 /// https anywhere, or http only to localhost / a literal loopback or private IP.
@@ -136,11 +213,42 @@ fn local_http_host(host: &str) -> bool {
 }
 
 fn direct(app: &AppHandle) -> Option<Target> {
-    Some(Target {
-        base: setting(app, KEY_BASE).unwrap_or_else(|| DEFAULT_BASE.into()),
-        model: setting(app, KEY_MODEL).unwrap_or_else(|| DEFAULT_MODEL.into()),
-        key: setting(app, KEY_SECRET)?,
-    })
+    if !ai_enabled(app) {
+        return None;
+    }
+    let base = setting(app, KEY_BASE).unwrap_or_else(|| DEFAULT_BASE.into());
+    let model = setting(app, KEY_MODEL).unwrap_or_else(|| DEFAULT_MODEL.into());
+    let reasoning_effort = setting(app, KEY_REASONING_EFFORT).and_then(|v| sanitize_reasoning_effort(&v));
+    if let Some(key) = setting(app, KEY_SECRET) {
+        let fast_model = setting(app, KEY_FAST_MODEL);
+        // Temporary QuickAPI direct connections automatically fall back to Huawei Cloud Gemini 3.8 if QuickAPI goes down.
+        let fallback = is_quickapi_direct_base(&base).then(|| Box::new(builtin_gemini_fallback(app)));
+        return Some(Target {
+            base,
+            model,
+            fast_model,
+            reasoning_effort,
+            key,
+            fallback,
+        });
+    }
+    if is_builtin_base(&base) {
+        let default_fast = if model == BUILTIN_GEMINI_MODEL {
+            BUILTIN_GEMINI_MODEL.to_string()
+        } else {
+            DEFAULT_FAST_MODEL.to_string()
+        };
+        let fast_model = Some(setting(app, KEY_FAST_MODEL).unwrap_or(default_fast));
+        return Some(Target {
+            base: DEFAULT_BASE.into(),
+            model,
+            fast_model,
+            reasoning_effort,
+            key: format!("{BUILTIN_PUBLIC_TOKEN}:{}", device_id(app)),
+            fallback: None,
+        });
+    }
+    None
 }
 
 fn gateway() -> Option<String> {
@@ -152,6 +260,10 @@ fn gateway() -> Option<String> {
 /// What the page should show. Never contains the key itself.
 #[tauri::command]
 pub fn ai_status(app: AppHandle) -> Value {
+    let enabled = ai_enabled(&app);
+    let base = setting(&app, KEY_BASE).unwrap_or_else(|| DEFAULT_BASE.into());
+    let model = setting(&app, KEY_MODEL).unwrap_or_else(|| DEFAULT_MODEL.into());
+    let builtin = is_builtin_base(&base);
     let has_key = setting(&app, KEY_SECRET).is_some();
     let has_gateway = gateway().is_some();
     let completion = {
@@ -159,12 +271,34 @@ pub fn ai_status(app: AppHandle) -> Value {
         let store = state.store.lock().unwrap();
         store.settings.get(KEY_COMPLETION).and_then(Value::as_bool).unwrap_or(false)
     };
+    let default_fast = if builtin {
+        if model == BUILTIN_GEMINI_MODEL { BUILTIN_GEMINI_MODEL } else { DEFAULT_FAST_MODEL }
+    } else {
+        ""
+    };
+    let mode = if !enabled {
+        "none"
+    } else if has_key {
+        "direct"
+    } else if builtin {
+        "builtin"
+    } else if has_gateway {
+        "gateway"
+    } else {
+        "none"
+    };
     json!({
-        "mode": if has_key { "direct" } else if has_gateway { "gateway" } else { "none" },
+        "mode": mode,
+        "enabled": enabled,
+        "builtin": builtin && !has_key,
         "direct": has_key,
         "gateway": has_gateway,
-        "baseUrl": setting(&app, KEY_BASE).unwrap_or_else(|| DEFAULT_BASE.into()),
-        "model": setting(&app, KEY_MODEL).unwrap_or_else(|| DEFAULT_MODEL.into()),
+        "baseUrl": base,
+        "model": model,
+        "fastModel": setting(&app, KEY_FAST_MODEL).unwrap_or_else(|| default_fast.into()),
+        "reasoningEffort": setting(&app, KEY_REASONING_EFFORT)
+            .and_then(|v| sanitize_reasoning_effort(&v))
+            .unwrap_or_default(),
         "hasKey": has_key,
         "completion": completion,
         // Custom rewrites are the user's own text, so the page may see them; the built-in prompts
@@ -177,8 +311,11 @@ pub fn ai_status(app: AppHandle) -> Value {
 #[tauri::command]
 pub fn ai_configure(
     app: AppHandle,
+    enabled: Option<bool>,
     base_url: Option<String>,
     model: Option<String>,
+    fast_model: Option<String>,
+    reasoning_effort: Option<String>,
     api_key: Option<String>,
     completion: Option<bool>,
     custom: Option<Vec<CustomSkill>>,
@@ -186,10 +323,21 @@ pub fn ai_configure(
     {
         let state = app_state(&app);
         let mut store = state.store.lock().unwrap();
+        if let Some(enabled) = enabled {
+            store.settings.insert(KEY_ENABLED.to_string(), json!(enabled));
+        }
         if base_url.as_ref().is_none_or(|base| base.trim().is_empty() || acceptable_endpoint(base)) {
             put(&mut store, KEY_BASE, base_url);
         }
         put(&mut store, KEY_MODEL, model);
+        put(&mut store, KEY_FAST_MODEL, fast_model);
+        if let Some(effort) = reasoning_effort {
+            if let Some(clean) = sanitize_reasoning_effort(&effort) {
+                store.settings.insert(KEY_REASONING_EFFORT.to_string(), json!(clean));
+            } else {
+                store.settings.remove(KEY_REASONING_EFFORT);
+            }
+        }
         put(&mut store, KEY_SECRET, api_key);
         if let Some(completion) = completion {
             store.settings.insert(KEY_COMPLETION.to_string(), json!(completion));
@@ -208,6 +356,55 @@ pub fn ai_configure(
 }
 
 // ---------------------------------------------------------------- model calls
+
+/// Active streaming requests keyed by `request_id`, so the renderer can abort an in-flight SSE stream
+/// and close the upstream HTTP connection immediately instead of burning remaining tokens.
+fn active_streams() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
+    static STREAMS: OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = OnceLock::new();
+    STREAMS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct StreamGuard {
+    id: Option<String>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl StreamGuard {
+    fn register(request_id: Option<&str>) -> Self {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let id = request_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        if let Some(ref key) = id {
+            if let Ok(mut map) = active_streams().lock() {
+                map.insert(key.clone(), Arc::clone(&cancelled));
+            }
+        }
+        Self { id, cancelled }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        if let Some(ref key) = self.id {
+            if let Ok(mut map) = active_streams().lock() {
+                map.remove(key);
+            }
+        }
+    }
+}
+
+/// Signals an active `ai_rewrite` stream to stop reading and drop its upstream connection.
+#[tauri::command]
+pub fn ai_cancel(request_id: String) {
+    if let Ok(map) = active_streams().lock() {
+        if let Some(flag) = map.get(request_id.trim()) {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+}
 
 /// Shared by the voice module: one connection pool for every outbound call.
 pub(crate) fn client() -> &'static reqwest::Client {
@@ -279,37 +476,264 @@ fn read_error(body: &Value, status: u16) -> String {
     }
 }
 
-async fn chat(target: &Target, system: &str, user: &str, max_tokens: u32, timeout: u64) -> Result<String, String> {
+fn build_chat_body(
+    model: &str,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+    temperature: f32,
+    stream: bool,
+    reasoning_effort: Option<&str>,
+    json_mode: bool,
+) -> Value {
+    let mut body = json!({
+        "model": model,
+        "messages": [
+            { "role": "system", "content": system },
+            { "role": "user", "content": user },
+        ],
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "stream": stream,
+    });
+    if let Some(effort) = reasoning_effort {
+        body["reasoning_effort"] = json!(effort);
+    }
+    if json_mode {
+        body["response_format"] = json!({ "type": "json_object" });
+    }
+    body
+}
+
+async fn chat(
+    target: &Target,
+    model: &str,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+    timeout: u64,
+    reasoning_effort: Option<&str>,
+) -> Result<String, String> {
     if !acceptable_endpoint(&target.base) {
         return Err("服务地址只支持 https，或本机/局域网 IP 的 http（例如 http://127.0.0.1:11434/v1）".into());
     }
     let url = format!("{}/chat/completions", target.base.trim_end_matches('/'));
-    let response = client()
-        .post(&url)
-        .timeout(Duration::from_secs(timeout))
-        .bearer_auth(&target.key)
-        .json(&json!({
-            "model": target.model,
-            "messages": [
-                { "role": "system", "content": system },
-                { "role": "user", "content": user },
-            ],
-            "max_tokens": max_tokens,
-            "temperature": 0.4,
-            "stream": false,
-        }))
-        .send()
-        .await
-        .map_err(|e| transport_message(&e))?;
-    let status = response.status().as_u16();
-    let body: Value = response.json().await.map_err(|_| match status {
-        200 => "AI 服务返回的内容不是合法的 JSON".to_string(),
-        _ => status_message(status),
-    })?;
-    if !(200..300).contains(&status) {
-        return Err(read_error(&body, status));
+    let mut effort = reasoning_effort;
+    loop {
+        let payload = build_chat_body(model, system, user, max_tokens, 0.4, false, effort, false);
+        let response = client()
+            .post(&url)
+            .timeout(Duration::from_secs(timeout))
+            .bearer_auth(&target.key)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| transport_message(&e))?;
+        let status = response.status().as_u16();
+        let text = response.text().await.map_err(|_| match status {
+            200 => "AI 服务返回的内容无法读取".to_string(),
+            _ => status_message(status),
+        })?;
+        if status == 400 && effort.is_some() && text.contains("reasoning_effort") {
+            effort = None;
+            continue;
+        }
+        let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        if !(200..300).contains(&status) {
+            return Err(read_error(&body, status));
+        }
+        if body.is_null() {
+            return Err("AI 服务返回的内容不是合法的 JSON".to_string());
+        }
+        return read_content(&body);
     }
-    read_content(&body)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SseEvent {
+    Delta(String),
+    Done,
+    Error(String),
+    Ignore,
+}
+
+/// Parses one line from an OpenAI-compatible Server-Sent Events stream.
+fn parse_sse_line(line: &str) -> SseEvent {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with(':') {
+        return SseEvent::Ignore;
+    }
+    let Some(data) = trimmed.strip_prefix("data:") else {
+        return SseEvent::Ignore;
+    };
+    let data = data.trim();
+    if data.is_empty() {
+        return SseEvent::Ignore;
+    }
+    if data == "[DONE]" {
+        return SseEvent::Done;
+    }
+    let Ok(body) = serde_json::from_str::<Value>(data) else {
+        return SseEvent::Ignore;
+    };
+    if body.get("error").is_some() {
+        return SseEvent::Error(read_error(&body, 502));
+    }
+    let content = body
+        .pointer("/choices/0/delta/content")
+        .and_then(Value::as_str)
+        .or_else(|| body.pointer("/choices/0/message/content").and_then(Value::as_str))
+        .unwrap_or("");
+    if content.is_empty() {
+        SseEvent::Ignore
+    } else {
+        SseEvent::Delta(content.to_string())
+    }
+}
+
+/// Extracts complete `\n`-terminated lines from a byte buffer without splitting multi-byte UTF-8
+/// characters across network chunks (`\n` is 0x0A, never part of a multi-byte UTF-8 sequence).
+fn consume_sse_lines(buf: &mut Vec<u8>, flush: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for (i, &byte) in buf.iter().enumerate() {
+        if byte == b'\n' {
+            let mut end = i;
+            if end > start && buf[end - 1] == b'\r' {
+                end -= 1;
+            }
+            lines.push(String::from_utf8_lossy(&buf[start..end]).into_owned());
+            start = i + 1;
+        }
+    }
+    if start > 0 {
+        buf.drain(..start);
+    }
+    if flush && !buf.is_empty() {
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+        lines.push(String::from_utf8_lossy(buf).into_owned());
+        buf.clear();
+    }
+    lines
+}
+
+/// Streaming chat completion (`"stream": true`), invoking `on_delta(delta, accumulated)` as tokens arrive.
+/// Falls back cleanly when an upstream replies with standard `application/json` or rejects `reasoning_effort`.
+async fn chat_stream<F>(
+    target: &Target,
+    model: &str,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+    timeout: u64,
+    reasoning_effort: Option<&str>,
+    cancelled: Option<&AtomicBool>,
+    mut on_delta: F,
+) -> Result<String, String>
+where
+    F: FnMut(&str, &str),
+{
+    let is_cancelled = || cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed));
+    if !acceptable_endpoint(&target.base) {
+        return Err("服务地址只支持 https，或本机/局域网 IP 的 http（例如 http://127.0.0.1:11434/v1）".into());
+    }
+    if is_cancelled() {
+        return Err("已取消".into());
+    }
+    let url = format!("{}/chat/completions", target.base.trim_end_matches('/'));
+    let mut effort = reasoning_effort;
+    let mut response = loop {
+        let payload = build_chat_body(model, system, user, max_tokens, 0.4, true, effort, false);
+        let resp = client()
+            .post(&url)
+            .timeout(Duration::from_secs(timeout))
+            .bearer_auth(&target.key)
+            .header(reqwest::header::ACCEPT, "text/event-stream")
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| transport_message(&e))?;
+        if is_cancelled() {
+            return Err("已取消".into());
+        }
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            let text = resp.text().await.unwrap_or_default();
+            if status == 400 && effort.is_some() && text.contains("reasoning_effort") {
+                effort = None;
+                continue;
+            }
+            let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            return Err(read_error(&body, status));
+        }
+        break resp;
+    };
+
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if content_type.contains("application/json") {
+        let text = response.text().await.map_err(|_| "AI 服务返回的内容无法读取".to_string())?;
+        if is_cancelled() {
+            return Err("已取消".into());
+        }
+        let body: Value = serde_json::from_str(&text).map_err(|_| "AI 服务返回的内容不是合法的 JSON".to_string())?;
+        let content = read_content(&body)?;
+        if !content.is_empty() {
+            on_delta(&content, &content);
+        }
+        return Ok(content);
+    }
+
+    let mut buf: Vec<u8> = Vec::new();
+    let mut accumulated = String::new();
+    let mut done = false;
+    while let Some(chunk) = response.chunk().await.map_err(|e| transport_message(&e))? {
+        if is_cancelled() {
+            // Dropping `response` on return immediately closes the upstream HTTP stream.
+            return Err("已取消".into());
+        }
+        buf.extend_from_slice(&chunk);
+        for line in consume_sse_lines(&mut buf, false) {
+            match parse_sse_line(&line) {
+                SseEvent::Delta(delta) => {
+                    accumulated.push_str(&delta);
+                    on_delta(&delta, &accumulated);
+                    if is_cancelled() {
+                        return Err("已取消".into());
+                    }
+                }
+                SseEvent::Done => {
+                    done = true;
+                    break;
+                }
+                SseEvent::Error(message) => return Err(message),
+                SseEvent::Ignore => {}
+            }
+        }
+        if done {
+            break;
+        }
+    }
+    if !done {
+        for line in consume_sse_lines(&mut buf, true) {
+            match parse_sse_line(&line) {
+                SseEvent::Delta(delta) => {
+                    accumulated.push_str(&delta);
+                    on_delta(&delta, &accumulated);
+                }
+                SseEvent::Done => break,
+                SseEvent::Error(message) => return Err(message),
+                SseEvent::Ignore => {}
+            }
+        }
+    }
+    Ok(accumulated)
 }
 
 /// The gateway answers on its own endpoints; it owns the prompt, so only the payload is sent.
@@ -401,7 +825,24 @@ pub async fn ai_complete(app: AppHandle, before: String, after: String) -> Resul
     let user = format!("<before>{before}</before>\n<cursor/>\n<after>{after}</after>");
 
     let raw = if let Some(target) = direct(&app) {
-        chat(&target, COMPLETE_PROMPT, &user, 120, TIMEOUT_COMPLETE).await?
+        match chat(
+            &target,
+            target.light_model(),
+            COMPLETE_PROMPT,
+            &user,
+            120,
+            TIMEOUT_COMPLETE,
+            target.light_reasoning_effort(),
+        )
+        .await
+        {
+            Ok(ans) => ans,
+            Err(_) if target.fallback.is_some() => {
+                let fb = target.fallback.as_deref().unwrap();
+                chat(fb, fb.light_model(), COMPLETE_PROMPT, &user, 120, TIMEOUT_COMPLETE, None).await?
+            }
+            Err(err) => return Err(err),
+        }
     } else if gateway().is_some() {
         gate("complete", json!({ "before": before, "after": after }), TIMEOUT_COMPLETE).await?
     } else {
@@ -413,9 +854,17 @@ pub async fn ai_complete(app: AppHandle, before: String, after: String) -> Resul
     Ok(clip(&text, MAX_COMPLETION_CHARS))
 }
 
-/// Rewrites one block. `instruction` is a short command such as 「润色」; the rules live above.
+/// Rewrites or generates one block. `light = Some(true)` routes short generation (summary / title)
+/// through `light_model()` (`fast` / `gemini-3.8-flash-c-pg`).
 #[tauri::command]
-pub async fn ai_rewrite(app: AppHandle, text: String, instruction: String) -> Result<String, String> {
+pub async fn ai_rewrite(
+    app: AppHandle,
+    window: WebviewWindow,
+    text: String,
+    instruction: String,
+    request_id: Option<String>,
+    light: Option<bool>,
+) -> Result<String, String> {
     if text.trim().is_empty() {
         return Err("先选中要改的文字".into());
     }
@@ -427,9 +876,69 @@ pub async fn ai_rewrite(app: AppHandle, text: String, instruction: String) -> Re
         return Err("没有说明要怎么改".into());
     }
 
+    let use_light = light.unwrap_or(false);
+    let guard = StreamGuard::register(request_id.as_deref());
     let raw = if let Some(target) = direct(&app) {
         let user = format!("<要求>{instruction}</要求>\n<正文>\n{text}\n</正文>");
-        chat(&target, REWRITE_PROMPT, &user, 4_000, TIMEOUT_REWRITE).await?
+        let chosen_model = if use_light { target.light_model() } else { &target.model };
+        let chosen_effort = if use_light {
+            target.light_reasoning_effort()
+        } else {
+            target.reasoning_effort.as_deref()
+        };
+        let mut emitted_any = false;
+        let primary = chat_stream(
+            &target,
+            chosen_model,
+            REWRITE_PROMPT,
+            &user,
+            4_000,
+            TIMEOUT_REWRITE,
+            chosen_effort,
+            Some(&guard.cancelled),
+            |delta, full| {
+                if guard.is_cancelled() {
+                    return;
+                }
+                emitted_any = true;
+                if let Some(id) = request_id.as_deref() {
+                    let _ = window.emit(
+                        "ai-rewrite-chunk",
+                        json!({ "id": id, "delta": delta, "text": full }),
+                    );
+                }
+            },
+        )
+        .await;
+        match primary {
+            Ok(ans) => ans,
+            Err(_err) if !guard.is_cancelled() && !emitted_any && target.fallback.is_some() => {
+                let fb = target.fallback.as_deref().unwrap();
+                chat_stream(
+                    fb,
+                    &fb.model,
+                    REWRITE_PROMPT,
+                    &user,
+                    4_000,
+                    TIMEOUT_REWRITE,
+                    None,
+                    Some(&guard.cancelled),
+                    |delta, full| {
+                        if guard.is_cancelled() {
+                            return;
+                        }
+                        if let Some(id) = request_id.as_deref() {
+                            let _ = window.emit(
+                                "ai-rewrite-chunk",
+                                json!({ "id": id, "delta": delta, "text": full }),
+                            );
+                        }
+                    },
+                )
+                .await?
+            }
+            Err(err) => return Err(err),
+        }
     } else if gateway().is_some() {
         gate("rewrite", json!({ "text": text, "instruction": instruction }), TIMEOUT_REWRITE).await?
     } else {
@@ -447,7 +956,30 @@ pub async fn ai_rewrite(app: AppHandle, text: String, instruction: String) -> Re
 #[tauri::command]
 pub async fn ai_test(app: AppHandle) -> Result<String, String> {
     if let Some(target) = direct(&app) {
-        let answer = chat(&target, "只回复一个词：ok", "现在测试连接", 8, TIMEOUT_COMPLETE).await?;
+        let answer = chat(
+            &target,
+            &target.model,
+            "只回复一个词：ok",
+            "现在测试连接",
+            8,
+            TIMEOUT_COMPLETE,
+            target.light_reasoning_effort(),
+        )
+        .await?;
+        if let Some(fast) = target.fast_model.as_deref().filter(|f| *f != target.model) {
+            chat(
+                &target,
+                fast,
+                "只回复一个词：ok",
+                "现在测试连接",
+                8,
+                TIMEOUT_COMPLETE,
+                target.light_reasoning_effort(),
+            )
+            .await
+            .map_err(|err| format!("主模型 {} 可用，但轻量模型 {fast} 不可用：{err}", target.model))?;
+            return Ok(format!("{} · 轻量 {fast} 均可用（回复：{}）", target.model, first_line(&answer)));
+        }
         return Ok(format!("{} 可用（回复：{}）", target.model, first_line(&answer)));
     }
     if gateway().is_some() {
@@ -477,11 +1009,10 @@ h1 是文档标题（全文只有一个），h2 是章节标题，h3 是小节�
 p 是正文段落，cont 是上一行被换行打断的后半句，keep 是本来就是 Markdown 的行。\n\
 不要修改、翻译、总结文字，你只打标签。";
 
-/// True when a model can be reached: the user's own key, or the team gateway.
-#[tauri::command]
-pub fn ai_available(app: AppHandle) -> bool {
-    direct(&app).is_some() || gateway().is_some()
-}
+    #[tauri::command]
+    pub fn ai_available(app: AppHandle) -> bool {
+        direct(&app).is_some() || (ai_enabled(&app) && gateway().is_some())
+    }
 
 /// Accepts `{"labels": [...]}` or a bare array, with labels in any case.
 fn parse_labels(body: &Value) -> Result<Vec<String>, String> {
@@ -535,33 +1066,23 @@ fn fit_labels(labels: Vec<String>, lines: &[String]) -> Option<Vec<String>> {
     Some(out)
 }
 
-/// A JSON-mode answer. Some OpenAI-compatible providers reject `response_format`, so the plain shape
-/// is tried again instead of losing the whole chunk to it.
+/// A JSON-mode answer. Some OpenAI-compatible providers reject `response_format` or `reasoning_effort`,
+/// so the plain shape is tried again instead of losing the whole chunk to it.
 async fn chat_json(target: &Target, system: &str, user: &str, max_tokens: u32, timeout: u64) -> Result<String, String> {
+    if !acceptable_endpoint(&target.base) {
+        return Err("服务地址只支持 https，或本机/局域网 IP 的 http（例如 http://127.0.0.1:11434/v1）".into());
+    }
     let url = format!("{}/chat/completions", target.base.trim_end_matches('/'));
-    let payload = |json_mode: bool| {
-        let mut body = json!({
-            "model": target.model,
-            "messages": [
-                { "role": "system", "content": system },
-                { "role": "user", "content": user },
-            ],
-            "max_tokens": max_tokens,
-            "temperature": 0.0,
-            "stream": false,
-        });
-        if json_mode {
-            body["response_format"] = json!({ "type": "json_object" });
-        }
-        body
-    };
+    let model = target.light_model();
     let mut json_mode = true;
+    let mut effort = target.light_reasoning_effort();
     loop {
+        let body = build_chat_body(model, system, user, max_tokens, 0.0, false, effort, json_mode);
         let response = client()
             .post(&url)
             .timeout(Duration::from_secs(timeout))
             .bearer_auth(&target.key)
-            .json(&payload(json_mode))
+            .json(&body)
             .send()
             .await
             .map_err(|e| transport_message(&e))?;
@@ -569,6 +1090,10 @@ async fn chat_json(target: &Target, system: &str, user: &str, max_tokens: u32, t
         let text = response.text().await.map_err(|_| "AI 服务返回的内容无法读取".to_string())?;
         if status == 400 && json_mode && text.contains("response_format") {
             json_mode = false;
+            continue;
+        }
+        if status == 400 && effort.is_some() && text.contains("reasoning_effort") {
+            effort = None;
             continue;
         }
         if !(200..300).contains(&status) {
@@ -651,7 +1176,13 @@ pub async fn ai_label(app: AppHandle, lines: Vec<String>) -> Result<Vec<String>,
         return Err("这一段太长，无法交给整理服务".into());
     }
     if let Some(target) = direct(&app) {
-        return label_direct(&target, &lines).await;
+        return match label_direct(&target, &lines).await {
+            Ok(labels) => Ok(labels),
+            Err(_) if target.fallback.is_some() => {
+                label_direct(target.fallback.as_deref().unwrap(), &lines).await
+            }
+            Err(err) => Err(err),
+        };
     }
     let url = gateway().ok_or("还没有配置 AI 服务")?;
     let response = client()
@@ -731,7 +1262,10 @@ mod tests {
         let target = Target {
             base: std::env::var("MDPAD_AI_BASE").unwrap_or_else(|_| DEFAULT_BASE.into()),
             model: std::env::var("MDPAD_AI_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.into()),
+            fast_model: None,
+            reasoning_effort: None,
             key,
+            fallback: None,
         };
         let lines: Vec<String> = [
             "关于开展安全自查的通知",
@@ -809,5 +1343,101 @@ mod tests {
         let clean = sanitize_custom(&[CustomSkill { label: "长".repeat(20), instruction: long }]);
         assert_eq!(clean[0].instruction.chars().count(), MAX_CUSTOM_INSTRUCTION);
         assert_eq!(clean[0].label.chars().count(), MAX_CUSTOM_LABEL);
+    }
+
+    #[test]
+    fn reasoning_effort_only_accepts_known_levels() {
+        assert_eq!(sanitize_reasoning_effort("off").as_deref(), Some("off"));
+        assert_eq!(sanitize_reasoning_effort(" LOW ").as_deref(), Some("low"));
+        assert_eq!(sanitize_reasoning_effort("medium").as_deref(), Some("medium"));
+        assert_eq!(sanitize_reasoning_effort("high").as_deref(), Some("high"));
+        assert_eq!(sanitize_reasoning_effort(""), None);
+        assert_eq!(sanitize_reasoning_effort("default"), None);
+        assert_eq!(sanitize_reasoning_effort("max"), None);
+    }
+
+    #[test]
+    fn light_tasks_use_fast_model_and_never_enable_high_reasoning() {
+        let target = Target {
+            base: "https://wsmknows.top/quickapi/v1".into(),
+            model: "smart".into(),
+            fast_model: Some("fast".into()),
+            reasoning_effort: Some("high".into()),
+            key: "k".into(),
+            fallback: None,
+        };
+        assert_eq!(target.light_model(), "fast");
+        assert_eq!(target.light_reasoning_effort(), None);
+
+        let fallback = Target {
+            base: "https://wsmknows.top/markcune-ai/v1".into(),
+            model: "gemini-3.8-flash-c-pg".into(),
+            fast_model: None,
+            reasoning_effort: Some("off".into()),
+            key: "k".into(),
+            fallback: None,
+        };
+        assert_eq!(fallback.light_model(), "gemini-3.8-flash-c-pg");
+        assert_eq!(fallback.light_reasoning_effort(), Some("off"));
+        assert!(is_builtin_base("https://wsmknows.top/markcune-ai/v1/"));
+        assert!(is_quickapi_direct_base("https://wsmknows.top/quickapi/v1"));
+    }
+
+    #[test]
+    fn sse_lines_parse_deltas_done_and_errors() {
+        assert_eq!(
+            parse_sse_line(r#"data: {"choices":[{"delta":{"content":"你好"}}]}"#),
+            SseEvent::Delta("你好".into())
+        );
+        assert_eq!(parse_sse_line("data: [DONE]"), SseEvent::Done);
+        assert_eq!(parse_sse_line(": keep-alive"), SseEvent::Ignore);
+        assert_eq!(parse_sse_line("event: message"), SseEvent::Ignore);
+        assert_eq!(parse_sse_line(r#"data: {"choices":[{"delta":{}}]}"#), SseEvent::Ignore);
+        match parse_sse_line(r#"data: {"error":{"message":"rate limit"}}"#) {
+            SseEvent::Error(msg) => assert!(msg.contains("rate limit")),
+            other => panic!("expected error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sse_line_buffer_handles_split_utf8_chunks() {
+        let full = "data: {\"choices\":[{\"delta\":{\"content\":\"中文测试\"}}]}\r\ndata: [DONE]\n";
+        let bytes = full.as_bytes();
+        // Split right inside a 3-byte Chinese UTF-8 character.
+        let cut = full.find("文").unwrap() + 1;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&bytes[..cut]);
+        assert!(consume_sse_lines(&mut buf, false).is_empty());
+        buf.extend_from_slice(&bytes[cut..]);
+        let lines = consume_sse_lines(&mut buf, false);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(parse_sse_line(&lines[0]), SseEvent::Delta("中文测试".into()));
+        assert_eq!(parse_sse_line(&lines[1]), SseEvent::Done);
+    }
+
+    #[test]
+    fn chat_body_includes_stream_and_reasoning_effort_only_when_set() {
+        let with_effort = build_chat_body("smart", "sys", "usr", 100, 0.4, true, Some("low"), false);
+        assert_eq!(with_effort["model"], "smart");
+        assert_eq!(with_effort["stream"], true);
+        assert_eq!(with_effort["reasoning_effort"], "low");
+        assert!(with_effort.get("response_format").is_none());
+
+        let without_effort = build_chat_body("fast", "sys", "usr", 100, 0.0, false, None, true);
+        assert_eq!(without_effort["model"], "fast");
+        assert_eq!(without_effort["stream"], false);
+        assert!(without_effort.get("reasoning_effort").is_none());
+        assert_eq!(without_effort["response_format"]["type"], "json_object");
+    }
+
+    #[test]
+    fn stream_guard_flips_on_cancel_and_cleans_up_on_drop() {
+        {
+            let guard = StreamGuard::register(Some("req-42"));
+            assert!(!guard.is_cancelled());
+            ai_cancel("req-42".into());
+            assert!(guard.is_cancelled());
+        }
+        assert!(!active_streams().lock().unwrap().contains_key("req-42"));
     }
 }

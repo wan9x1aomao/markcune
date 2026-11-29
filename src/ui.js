@@ -49,6 +49,30 @@ export function showMenu(items, anchor, options = {}) {
     heading.textContent = options.title;
     menu.appendChild(heading);
   }
+  let quickInput = null;
+  if (options.input && typeof options.input.onSubmit === 'function') {
+    const form = document.createElement('form');
+    form.className = 'menu-input-row';
+    quickInput = document.createElement('input');
+    quickInput.className = 'menu-input';
+    quickInput.type = 'text';
+    quickInput.maxLength = 200;
+    quickInput.spellcheck = false;
+    quickInput.placeholder = options.input.placeholder ?? '输入要求，回车生成…';
+    const submit = document.createElement('button');
+    submit.type = 'submit';
+    submit.className = 'menu-input-go';
+    submit.textContent = '生成';
+    form.append(quickInput, submit);
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      const val = quickInput.value.trim();
+      if (!val) return;
+      close();
+      options.input.onSubmit(val);
+    });
+    menu.appendChild(form);
+  }
   for (const item of items) {
     if (item === 'separator') {
       menu.appendChild(Object.assign(document.createElement('div'), { className: 'separator' }));
@@ -110,6 +134,7 @@ export function showMenu(items, anchor, options = {}) {
   setTimeout(() => {
     document.addEventListener('mousedown', onPointer, true);
     document.addEventListener('keydown', onKey, true);
+    if (options.input?.autoFocus) quickInput?.focus();
   });
   closeOpenMenu = close;
   return close;

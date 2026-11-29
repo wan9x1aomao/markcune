@@ -59,7 +59,14 @@ export const api = {
   /** `apiKey` omitted keeps the stored key; an empty string removes it. */
   aiConfigure: (options) => invoke('ai_configure', options),
   aiComplete: (before, after) => invoke('ai_complete', { before, after }),
-  aiRewrite: (text, instruction) => invoke('ai_rewrite', { text, instruction }),
+  aiRewrite: (text, instruction, requestId, light) =>
+    invoke('ai_rewrite', {
+      text,
+      instruction,
+      ...(requestId ? { requestId } : {}),
+      ...(light ? { light: true } : {}),
+    }),
+  aiCancel: (requestId) => invoke('ai_cancel', { requestId }),
   aiTest: () => invoke('ai_test'),
   voiceStatus: () => invoke('voice_status'),
   /** `apiKey` omitted keeps the stored key; an empty string removes it. */

@@ -4,9 +4,22 @@
 // `hasKey`, and every error arrives already worded by the shell, so the UI never invents a cause.
 import { api } from './bridge.js';
 
-const none = { mode: 'none', direct: false, gateway: false, baseUrl: '', model: '', hasKey: false, completion: false };
+const none = {
+  mode: 'none',
+  enabled: true,
+  builtin: false,
+  direct: false,
+  gateway: false,
+  baseUrl: '',
+  model: '',
+  fastModel: '',
+  reasoningEffort: '',
+  hasKey: false,
+  completion: false,
+};
 
 let status = { ...none };
+let rewriteSeq = 0;
 const listeners = new Set();
 
 function emit() {
@@ -54,9 +67,40 @@ export const ai = {
     const text = await api.aiComplete(before, after);
     return typeof text === 'string' ? text : '';
   },
-  async rewrite(text, instruction) {
+  async rewrite(text, instruction, { onChunk, signal, light = false } = {}) {
     if (!status.mode || status.mode === 'none') throw new Error('还没有配置 AI 服务');
-    const result = await api.aiRewrite(text, instruction);
-    return typeof result === 'string' ? result : '';
+    const requestId = onChunk || signal ? `rw-${++rewriteSeq}-${Date.now()}` : '';
+    let unlisten = null;
+    const onAbort = () => {
+      if (requestId) api.aiCancel(requestId).catch(() => {});
+    };
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        throw new Error('已取消');
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    if (onChunk && typeof api.on === 'function') {
+      try {
+        unlisten = await api.on('ai-rewrite-chunk', (payload) => {
+          if (!payload || payload.id !== requestId || signal?.aborted) return;
+          onChunk(String(payload.delta ?? ''), String(payload.text ?? ''));
+        });
+      } catch {
+        unlisten = null;
+      }
+    }
+    try {
+      const result = await api.aiRewrite(text, instruction, requestId || undefined, light);
+      return typeof result === 'string' ? result : '';
+    } finally {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      if (typeof unlisten === 'function') {
+        await Promise.resolve()
+          .then(() => unlisten())
+          .catch(() => {});
+      }
+    }
   },
 };

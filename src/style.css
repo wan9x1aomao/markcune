@@ -2023,7 +2023,7 @@ h3 .md-marker {
   opacity: 1;
 }
 #tidy-hint.busy .close {
-  display: none;
+  opacity: 0.85;
 }
 #tidy-hint .ring .track {
   stroke: var(--accent);
@@ -2097,6 +2097,21 @@ h3 .md-marker {
   border-radius: 7px;
   background: rgba(34, 160, 101, 0.08);
   box-shadow: inset 2px 0 0 var(--success);
+}
+.milkdown .ProseMirror .ai-new.ai-streaming::after {
+  content: '';
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  margin-left: 2px;
+  vertical-align: -0.15em;
+  border-radius: 1px;
+  background: var(--success);
+  animation: ai-stream-caret 0.9s ease-in-out infinite;
+}
+@keyframes ai-stream-caret {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.2; }
 }
 
 /* The accept / retry / reject bar, anchored under the proposal. */
@@ -2173,6 +2188,83 @@ body.ai-pending .ai-pick {
   font: inherit;
   font-size: 11px;
   color: var(--text-faint);
+}
+
+/* Inline ad-hoc instruction input inside AI popup menu */
+.popup-menu .menu-input-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px 6px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 4px;
+}
+.popup-menu .menu-input {
+  flex: 1;
+  min-width: 170px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--r-control);
+  border: 1px solid var(--line-strong);
+  background: var(--app-bg);
+  color: var(--text);
+  font-size: 12.5px;
+  outline: none;
+}
+.popup-menu .menu-input:focus {
+  border-color: var(--accent);
+  background: var(--surface);
+}
+.popup-menu .menu-input-go {
+  flex: none;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--r-control);
+  background: var(--accent);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 500;
+}
+.popup-menu .menu-input-go:hover {
+  background: var(--accent-text);
+}
+
+/* Source Mode (CodeMirror) floating AI preview + bar */
+.ai-source-card {
+  position: fixed;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+.ai-source-card .ai-source-bar {
+  position: static;
+}
+.ai-source-preview {
+  max-width: min(560px, 86vw);
+  max-height: 220px;
+  overflow: auto;
+  padding: 8px 11px;
+  border-radius: var(--r-card);
+  background: var(--surface);
+  box-shadow: 0 0 0 1px var(--line-strong), var(--shadow-float), inset 2px 0 0 var(--success);
+  color: var(--success);
+  font-family: var(--font-code);
+  font-size: 12.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+}
+.ai-source-preview.ai-streaming::after {
+  content: '';
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  margin-left: 2px;
+  vertical-align: -0.15em;
+  border-radius: 1px;
+  background: var(--success);
+  animation: ai-stream-caret 0.9s ease-in-out infinite;
 }
 
 /* The small button that appears beside a selection. */

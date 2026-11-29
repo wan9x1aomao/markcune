@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/wan9x1aomao/markcune/actions/workflows/ci.yml/badge.svg)](https://github.com/wan9x1aomao/markcune/actions/workflows/ci.yml)
 
-MarkCune（原 MDPad 编辑器）是一款轻量、免费的本地 Markdown 编辑器。文稿以标准 Markdown 文件保存在本机，编辑和保存可离线完成。AI 与语音转写只会把相关内容发送到你配置的服务，MarkCune 不做中转。
+MarkCune（原 MDPad 编辑器）是一款轻量、免费的本地 Markdown 编辑器。文稿以标准 Markdown 文件保存在本机，编辑和保存可离线完成。内置带每日免费限额的云端 AI 通道开箱即用（仅发送当前选区或续写上下文，不保存文稿），也支持填入你自己的模型 Key 直连任意兼容服务或完全关闭 AI。
 
 **[官网与下载](https://wsmknows.top/markcune/)** ｜ [GitHub Release](https://github.com/wan9x1aomao/markcune/releases/latest) ｜ MIT ｜ macOS / Windows / Linux
 
@@ -28,7 +28,7 @@ MarkCune（原 MDPad 编辑器）是一款轻量、免费的本地 Markdown 编�
 - 所见即所得、源码和分屏编辑，支持 Markdown、代码高亮、LaTeX 与 Mermaid
 - 自动保存，草稿重启后恢复
 - 大段误删时先提示撤销或立即保存，支持恢复上次自动保存版本
-- AI 续写、改写和逐段审阅，只有点击「采纳」才会写入文档
+- AI 续写、流式改写、自由指令生成、摘要/标题提炼与逐段审阅（支持所见即所得与源码模式），只有点击「采纳」才会写入文档
 - 文件与大纲支持多种布局，偏好自动记住
 - 从链接导入 GitHub 书库和文章，图片可随文档保存
 - 导出单文件网页、Word、PDF 和 PNG 长图

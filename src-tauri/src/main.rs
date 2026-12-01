@@ -36,14 +36,37 @@ fn focused_window(app: &AppHandle) -> Option<WebviewWindow> {
     app.webview_windows().into_values().find(|w| w.is_focused().unwrap_or(false))
 }
 
-fn create_window(app: &AppHandle, startup: Startup) {
+fn reserve_window(app: &AppHandle, startup: Startup) -> String {
     let state = app_state(app);
     let label = format!("doc-{}", state.next_id.fetch_add(1, Ordering::Relaxed));
-    state.windows.lock().unwrap().insert(label.clone(), WinState { startup: Some(startup.clone()), ..Default::default() });
+    state
+        .windows
+        .lock()
+        .unwrap()
+        .insert(label.clone(), WinState { startup: Some(startup.clone()), ..Default::default() });
     grant_startup(app, &label, &startup);
+    label
+}
 
+fn parent_window_position(app: &AppHandle) -> Option<(f64, f64)> {
+    let window = focused_window(app)?;
+    if window.is_minimized().unwrap_or(false) {
+        return None;
+    }
+    let position = window.outer_position().ok()?;
+    let scale = window.scale_factor().ok()?;
+    let logical = position.to_logical::<f64>(scale);
+    // Win32 parks minimized/hidden windows around (-32000, -32000); never cascade off-screen.
+    if logical.x < -10000.0 || logical.y < -10000.0 {
+        return None;
+    }
+    Some((logical.x + 24.0, logical.y + 24.0))
+}
+
+fn build_window(app: &AppHandle, label: &str) {
+    let state = app_state(app);
     let config = tauri::utils::config::WindowConfig {
-        label: label.clone(),
+        label: label.to_string(),
         url: WebviewUrl::App("index.html".into()),
         title: "MarkCune".into(),
         width: 1100.0,
@@ -64,21 +87,44 @@ fn create_window(app: &AppHandle, startup: Startup) {
         traffic_light_position: Some(tauri::utils::config::LogicalPosition { x: 16.0, y: 24.0 }),
         ..Default::default()
     };
-    let Ok(builder) = WebviewWindowBuilder::from_config(app, &config) else {
-        state.windows.lock().unwrap().remove(&label);
-        return;
-    };
-    let parent = focused_window(app).and_then(|w| Some((w.outer_position().ok()?, w.scale_factor().ok()?)));
-    let builder = match parent {
-        Some((position, scale)) => {
-            let position = position.to_logical::<f64>(scale);
-            builder.position(position.x + 24.0, position.y + 24.0)
+    let builder = match WebviewWindowBuilder::from_config(app, &config) {
+        Ok(builder) => builder,
+        Err(err) => {
+            eprintln!("failed to configure window {label}: {err}");
+            state.windows.lock().unwrap().remove(label);
+            return;
         }
+    };
+    let builder = match parent_window_position(app) {
+        Some((x, y)) => builder.position(x, y),
         None => builder.center(),
     };
-    if builder.build().is_err() {
-        state.windows.lock().unwrap().remove(&label);
+    if let Err(err) = builder.build() {
+        eprintln!("failed to create window {label}: {err}");
+        state.windows.lock().unwrap().remove(label);
     }
+}
+
+/// Synchronous window creation for `RunEvent::Ready` (before any WebView2 COM callback is on the
+/// stack, and needed on macOS so `mac_drop::install` can attach to the first window immediately).
+fn create_window_sync(app: &AppHandle, startup: Startup) {
+    let label = reserve_window(app, startup);
+    build_window(app, &label);
+}
+
+/// Runtime window creation: reserves state immediately (preventing races between back-to-back opens)
+/// and runs `WebviewWindowBuilder::build()` off the main UI thread.
+///
+/// On Windows, creating a WebView2 window synchronously inside a WebView2 COM IPC callback (or
+/// main-thread event callback) deadlocks inside `webview2_com::wait_with_pump` (tauri-apps/wry#583),
+/// leaving a blank frameless white window. Calling `build()` from a worker thread dispatches
+/// `Message::CreateWindow` via the event loop proxy after the active callback unwinds.
+fn spawn_window(app: &AppHandle, startup: Startup) {
+    let label = reserve_window(app, startup);
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        build_window(&handle, &label);
+    });
 }
 
 fn grant_startup(app: &AppHandle, label: &str, startup: &Startup) {
@@ -90,8 +136,9 @@ fn grant_startup(app: &AppHandle, label: &str, startup: &Startup) {
 }
 
 /// Opens a file or folder from outside (Finder, command line, second launch).
-fn open_path(app: &AppHandle, path: PathBuf) {
-    let path = absolute(&path);
+fn open_path(app: &AppHandle, path: PathBuf, sync_create: bool) {
+    let path = files::portable_path(&absolute(&path));
+    let canonical = std::fs::canonicalize(&path).ok();
     let is_dir = path.is_dir();
     let startup = if is_dir { Startup::Folder { path: path.clone() } } else { Startup::File { path: path.clone(), mode: None } };
 
@@ -104,7 +151,12 @@ fn open_path(app: &AppHandle, path: PathBuf) {
     let state = app_state(app);
     let target = {
         let mut windows = state.windows.lock().unwrap();
-        if let Some((label, _)) = windows.iter().find(|(_, w)| !is_dir && w.doc.as_deref() == Some(path.as_path())) {
+        let already_open = |w: &WinState| {
+            !is_dir
+                && (canonical.as_ref().is_some_and(|c| w.doc_canonical.as_ref() == Some(c))
+                    || w.doc.as_ref().is_some_and(|doc| files::same_portable_path(doc, &path)))
+        };
+        if let Some((label, _)) = windows.iter().find(|(_, w)| already_open(w)) {
             Target::Focus(label.clone())
         } else if let Some((label, w)) = windows.iter_mut().find(|(_, w)| matches!(w.startup, Some(Startup::Empty))) {
             w.startup = Some(startup.clone());
@@ -130,7 +182,13 @@ fn open_path(app: &AppHandle, path: PathBuf) {
             }
         }
         Target::Pending(label) => grant_startup(app, &label, &startup),
-        Target::New => create_window(app, startup),
+        Target::New => {
+            if sync_create {
+                create_window_sync(app, startup);
+            } else {
+                spawn_window(app, startup);
+            }
+        }
     }
 }
 
@@ -172,7 +230,7 @@ fn zoom(app: &AppHandle, window: &WebviewWindow, id: &str) {
 
 fn handle_menu(app: &AppHandle, id: &str) {
     match id {
-        "new-window" => return create_window(app, Startup::Empty),
+        "new-window" => return spawn_window(app, Startup::Empty),
         "quit" => return quit(app),
         _ => {}
     }
@@ -185,16 +243,16 @@ fn handle_menu(app: &AppHandle, id: &str) {
                 app.dialog().file().add_filter("Markdown 文稿", files::DOC_EXTENSIONS).pick_files(move |paths| {
                     for path in paths.unwrap_or_default().into_iter().filter_map(|p| p.into_path().ok()) {
                         if source {
-                            create_window(&handle, Startup::File { path, mode: Some("source".into()) });
+                            spawn_window(&handle, Startup::File { path, mode: Some("source".into()) });
                         } else {
-                            open_path(&handle, path);
+                            open_path(&handle, path, false);
                         }
                     }
                 });
             }
             "open-folder" => app.dialog().file().pick_folder(move |path| {
                 if let Some(path) = path.and_then(|p| p.into_path().ok()) {
-                    open_path(&handle, path);
+                    open_path(&handle, path, false);
                 }
             }),
             _ => {}
@@ -214,9 +272,16 @@ fn handle_menu(app: &AppHandle, id: &str) {
 
 /// Window-level actions the page triggers itself on Windows and Linux, which have no native menu.
 #[tauri::command]
-fn native_action(app: AppHandle, id: String) {
-    if matches!(id.as_str(), "new-window" | "quit" | "zoom-in" | "zoom-out" | "zoom-reset" | "fullscreen") {
-        handle_menu(&app, &id);
+async fn native_action(window: WebviewWindow, id: String) {
+    let app = window.app_handle();
+    match id.as_str() {
+        "new-window" => spawn_window(app, Startup::Empty),
+        "quit" => quit(app),
+        "zoom-in" | "zoom-out" | "zoom-reset" => zoom(app, &window, &id),
+        "fullscreen" => {
+            let _ = window.set_fullscreen(!window.is_fullscreen().unwrap_or(false));
+        }
+        _ => {}
     }
 }
 
@@ -473,29 +538,35 @@ async fn pick_image(window: WebviewWindow) -> Option<PathBuf> {
 }
 
 #[tauri::command]
-fn open_in_new_window(app: AppHandle, path: PathBuf, mode: Option<String>) {
-    let path = absolute(&path);
+async fn open_in_new_window(app: AppHandle, path: PathBuf, mode: Option<String>) {
+    let path = files::portable_path(&absolute(&path));
     let mode = mode.filter(|value| value == "source");
     let startup = if path.is_dir() { Startup::Folder { path } } else { Startup::File { path, mode } };
-    create_window(&app, startup);
+    spawn_window(&app, startup);
 }
 
 #[tauri::command]
-fn new_window(app: AppHandle) {
-    create_window(&app, Startup::Empty);
+async fn new_window(app: AppHandle) {
+    spawn_window(&app, Startup::Empty);
 }
 
 #[tauri::command]
-fn open_url(app: AppHandle, url: String) {
+async fn open_url(app: AppHandle, url: String) {
     let lower = url.to_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:") {
-        let _ = app.opener().open_url(url, None::<&str>);
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            let _ = app.opener().open_url(url, None::<&str>);
+        })
+        .await;
     }
 }
 
 #[tauri::command]
-fn reveal(app: AppHandle, path: PathBuf) {
-    let _ = app.opener().reveal_item_in_dir(path);
+async fn reveal(app: AppHandle, path: PathBuf) {
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let _ = app.opener().reveal_item_in_dir(path);
+    })
+    .await;
 }
 
 /// wry 0.57 prints through the platform webview, not through a JS `window.print()` we control.
@@ -762,12 +833,13 @@ fn open_dropped(app: &AppHandle, label: Option<&str>, paths: Vec<PathBuf>) {
         return;
     }
     for path in paths {
+        let path = files::portable_path(&path);
         let startup = if path.is_dir() {
             Startup::Folder { path }
         } else {
             Startup::File { path, mode: None }
         };
-        create_window(app, startup);
+        spawn_window(app, startup);
     }
 }
 
@@ -794,7 +866,8 @@ fn native_file_drop(window: &Window, event: &tauri::DragDropEvent) {
                     let pending = with_win(app, label, |w| w.pending_image.replace(real.clone())).flatten();
                     let result = files::image_data_url(webview.clone(), real);
                     with_win(app, label, |w| w.pending_image = pending);
-                    result.ok().map(|data| json!({ "data": data, "name": path.file_name() }))
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+                    result.ok().map(|data| json!({ "data": data, "name": name }))
                 }).collect();
                 let event = if images.is_empty() { "file-drop-unsupported" } else { "file-drop-images" };
                 let _ = app.emit_to(label, event, images);
@@ -949,10 +1022,10 @@ fn main() {
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
         let paths = path_args(argv.into_iter().skip(1), Path::new(&cwd));
         if paths.is_empty() {
-            create_window(app, Startup::Empty);
+            spawn_window(app, Startup::Empty);
         }
         for path in paths {
-            open_path(app, path);
+            open_path(app, path, false);
         }
     }));
 
@@ -1062,14 +1135,14 @@ fn main() {
                 #[cfg(target_os = "macos")]
                 mac_quit::install(app);
                 for (id, content) in files::saved_drafts(app) {
-                    create_window(app, Startup::Draft { id, content });
+                    create_window_sync(app, Startup::Draft { id, content });
                 }
                 let cwd = std::env::current_dir().unwrap_or_default();
                 for path in path_args(std::env::args().skip(1), &cwd) {
-                    open_path(app, path);
+                    open_path(app, path, true);
                 }
                 if app_state(app).windows.lock().unwrap().is_empty() {
-                    create_window(app, Startup::Empty);
+                    create_window_sync(app, Startup::Empty);
                 }
                 #[cfg(target_os = "macos")]
                 if let Some(window) = app.webview_windows().into_values().next() {
@@ -1080,14 +1153,14 @@ fn main() {
             RunEvent::Opened { urls } => {
                 for url in urls {
                     if let Ok(path) = url.to_file_path() {
-                        open_path(app, path);
+                        open_path(app, path, false);
                     }
                 }
             }
             #[cfg(target_os = "macos")]
             RunEvent::Reopen { has_visible_windows: false, .. } => {
                 if app.webview_windows().is_empty() {
-                    create_window(app, Startup::Empty);
+                    spawn_window(app, Startup::Empty);
                 }
             }
             RunEvent::ExitRequested { code: None, api, .. } => {
@@ -1097,7 +1170,7 @@ fn main() {
                     // Installing failed; keep the app running.
                     api.prevent_exit();
                     app_state(app).quitting.store(false, Ordering::Relaxed);
-                    create_window(app, Startup::Empty);
+                    spawn_window(app, Startup::Empty);
                     return;
                 }
                 // macOS document apps keep running after the last window closes.

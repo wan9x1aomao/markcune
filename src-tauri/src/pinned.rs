@@ -27,24 +27,31 @@ pub struct Pinned {
 
 impl Pinned {
     fn read(path: &Path, home: Option<&Path>) -> Self {
+        let portable = files::portable_path(path);
         Pinned {
-            path: path.to_path_buf(),
-            name: path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(),
-            dir: shorten(path.parent().unwrap_or_else(|| Path::new("")), home),
-            exists: path.is_file(),
+            name: portable.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(),
+            dir: shorten(portable.parent().unwrap_or_else(|| Path::new("")), home),
+            exists: portable.is_file(),
+            path: portable,
         }
     }
 }
 
 fn shorten(dir: &Path, home: Option<&Path>) -> String {
-    let text = dir.to_string_lossy().replace('\\', "/");
+    let text = files::portable_path(dir).to_string_lossy().replace('\\', "/");
     if let Some(home) = home {
-        let home = home.to_string_lossy().replace('\\', "/");
-        if text == home {
+        let home = files::portable_path(home).to_string_lossy().replace('\\', "/");
+        let windows_drive =
+            text.len() >= 2 && text.as_bytes()[0].is_ascii_alphabetic() && text.as_bytes()[1] == b':';
+        if text == home || (windows_drive && text.eq_ignore_ascii_case(&home)) {
             return "~".into();
         }
-        if let Some(rest) = text.strip_prefix(&format!("{home}/")) {
+        let prefix = format!("{home}/");
+        if let Some(rest) = text.strip_prefix(&prefix) {
             return format!("~/{rest}");
+        }
+        if windows_drive && text.len() > prefix.len() && text.is_char_boundary(prefix.len()) && text[..prefix.len()].eq_ignore_ascii_case(&prefix) {
+            return format!("~/{}", &text[prefix.len()..]);
         }
     }
     text
@@ -52,7 +59,7 @@ fn shorten(dir: &Path, home: Option<&Path>) -> String {
 
 /// Same document: equal after normalisation, or equal once symlinks are resolved.
 fn same(a: &Path, b: &Path) -> bool {
-    if a == b {
+    if files::same_portable_path(a, b) {
         return true;
     }
     match (a.canonicalize(), b.canonicalize()) {
@@ -83,7 +90,7 @@ fn add(list: &mut Vec<PathBuf>, path: &Path) -> Result<bool, String> {
     if list.len() >= MAX_PINNED {
         return Err(format!("置顶最多 {MAX_PINNED} 个，先取消几个"));
     }
-    list.push(path.to_path_buf());
+    list.push(files::portable_path(path));
     Ok(true)
 }
 
@@ -99,7 +106,7 @@ fn relink(list: &mut Vec<PathBuf>, from: &Path, to: &Path) -> Result<(), String>
     if list.iter().enumerate().any(|(i, pinned)| i != index && same(pinned, to)) {
         return Err("这个文件已经在置顶里".into());
     }
-    list[index] = to.to_path_buf();
+    list[index] = files::portable_path(to);
     Ok(())
 }
 
@@ -164,6 +171,9 @@ mod tests {
         assert_eq!(shorten(Path::new("/Users/me/Documents/工作"), Some(home)), "~/Documents/工作");
         assert_eq!(shorten(home, Some(home)), "~");
         assert_eq!(shorten(Path::new("/Volumes/资料/书"), Some(home)), "/Volumes/资料/书");
+        let win_home = Path::new(r"C:\Users\me");
+        assert_eq!(shorten(Path::new(r"\\?\C:\Users\me\Documents\工作"), Some(win_home)), "~/Documents/工作");
+        assert_eq!(shorten(Path::new(r"c:\users\me\notes"), Some(win_home)), "~/notes");
     }
 
     #[test]

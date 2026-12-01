@@ -79,11 +79,16 @@ impl Store {
     }
 
     pub fn position(&self, path: &Path) -> Option<Value> {
-        self.positions.iter().rev().find(|(p, _)| p == path).map(|(_, v)| v.clone())
+        self.positions
+            .iter()
+            .rev()
+            .find(|(p, _)| crate::files::same_portable_path(p, path))
+            .map(|(_, v)| v.clone())
     }
 
     pub fn set_position(&mut self, path: PathBuf, position: Value) {
-        self.positions.retain(|(p, _)| *p != path);
+        let path = crate::files::portable_path(&path);
+        self.positions.retain(|(p, _)| !crate::files::same_portable_path(p, &path));
         self.positions.push((path, position));
         if self.positions.len() > MAX_POSITIONS {
             let excess = self.positions.len() - MAX_POSITIONS;
@@ -99,7 +104,7 @@ impl Store {
             let target = crate::files::renamed_path(p, from, to)
                 .or_else(|| crate::files::renamed_path(p, &portable_from, &portable_to));
             if let Some(target) = target {
-                *p = target;
+                *p = crate::files::portable_path(&target);
             }
         };
         self.recent_files.iter_mut().for_each(rename);
@@ -111,8 +116,9 @@ impl Store {
 }
 
 fn push_recent(list: &mut Vec<PathBuf>, path: &Path) {
-    list.retain(|p| p != path);
-    list.insert(0, path.to_path_buf());
+    let path = crate::files::portable_path(path);
+    list.retain(|p| !crate::files::same_portable_path(p, &path));
+    list.insert(0, path);
     list.truncate(MAX_RECENT);
 }
 
@@ -171,5 +177,16 @@ mod tests {
             ("ai.completion", json!(true)),
         ]);
         assert_eq!(store.public_settings().len(), 5);
+    }
+
+    #[test]
+    fn windows_verbatim_and_plain_paths_share_position_and_deduplicate_recent() {
+        let mut store = Store::default();
+        store.positions.push((PathBuf::from(r"\\?\C:\Docs\Note.md"), json!({ "scrollTop": 42 })));
+        assert_eq!(store.position(Path::new(r"C:\docs\note.md")), Some(json!({ "scrollTop": 42 })));
+
+        push_recent(&mut store.recent_files, Path::new(r"\\?\C:\Docs\Note.md"));
+        push_recent(&mut store.recent_files, Path::new(r"C:\docs\note.md"));
+        assert_eq!(store.recent_files, vec![PathBuf::from(r"C:\docs\note.md")]);
     }
 }

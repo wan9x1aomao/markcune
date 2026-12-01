@@ -12,7 +12,7 @@ import { Decoration, DecorationSet } from '@milkdown/kit/prose/view';
 import { $prose } from '@milkdown/kit/utils';
 import { ai } from './ai-core.js';
 import { addExtraDecorations } from './lazy.js';
-import { toast } from './ui.js';
+import { formatKeys, toast } from './ui.js';
 
 export const proposalKey = new PluginKey('ai-proposal');
 
@@ -384,7 +384,7 @@ function buttons() {
   const wrap = document.createElement('span');
   wrap.className = 'ai-bar-actions';
   for (const [act, label, keys] of [
-    ['accept', '采纳', '⌘↵'],
+    ['accept', '采纳', formatKeys('Mod+↵')],
     ['retry', '重来', ''],
     ['reject', '拒绝', 'esc'],
   ]) {

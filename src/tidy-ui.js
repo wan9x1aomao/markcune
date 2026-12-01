@@ -3,7 +3,7 @@
 // This page only sends lines in chunks and gets labels back; a chunk that fails keeps the rule labels.
 import { api } from './bridge.js';
 import { applyLabels, chunkLines, needsTidy, ruleLabels, sameWords, splitLines, validateLabels } from './tidy.js';
-import { toast } from './ui.js';
+import { formatKeys, toast } from './ui.js';
 
 const MAX_CHECK_CHARS = 200_000; // beyond this the button check is skipped to keep typing smooth
 const RETRY_MS = 1500; // a long document means many requests; a busy provider means slow down, not give up
@@ -158,6 +158,8 @@ export function createTidyHint({ button, getEditor, docKey }) {
   let abortController = null;
   const go = button.querySelector('.go');
   const closeBtn = button.querySelector('.close');
+  const idleTitle = `一键整理格式（${formatKeys('Mod+Alt+L')}）`;
+  go.title = idleTitle;
 
   const svg = document.createElementNS(NS, 'svg');
   svg.setAttribute('class', 'ring');
@@ -249,7 +251,7 @@ export function createTidyHint({ button, getEditor, docKey }) {
     } finally {
       running = false;
       abortController = null;
-      go.removeAttribute('title');
+      go.title = idleTitle;
       if (closeBtn) closeBtn.title = '本篇不再提示';
       button.classList.remove('busy', 'spinning');
       button.style.removeProperty('min-width');

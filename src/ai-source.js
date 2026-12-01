@@ -5,7 +5,7 @@
 // so one Undo brings the original Markdown back.
 import { ai, onAiChange } from './ai-core.js';
 import { allSkills } from './ai-skills.js';
-import { prompt, showMenu, toast } from './ui.js';
+import { formatKeys, prompt, showMenu, toast } from './ui.js';
 
 let activeCleanup = null;
 
@@ -195,7 +195,7 @@ export async function proposeSourceRange(view, from, to, instruction, label, { l
     noteEl.textContent = label || '改写';
     noteEl.title = instruction;
     actionsEl.innerHTML = `
-      <button type="button" data-act="accept">采纳<kbd>⌘↵</kbd></button>
+      <button type="button" data-act="accept">采纳<kbd>${formatKeys('Mod+↵')}</kbd></button>
       <button type="button" data-act="retry">重来</button>
       <button type="button" data-act="reject">拒绝<kbd>esc</kbd></button>`;
     requestAnimationFrame(reposition);

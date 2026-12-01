@@ -281,12 +281,13 @@ pub struct Opened {
 }
 
 fn remember_document(app: &AppHandle, label: &str, path: &Path, content: &str) {
+    let display = portable_path(path);
     with_win(app, label, |w| {
-        w.doc = Some(path.to_path_buf());
+        w.doc = Some(display.clone());
         w.doc_canonical = std::fs::canonicalize(path).ok();
         w.version = Some(Version::of(content.as_bytes()));
     });
-    app_state(app).store.lock().unwrap().add_recent_file(path);
+    app_state(app).store.lock().unwrap().add_recent_file(&display);
     watch::update(app, label);
 }
 
@@ -312,10 +313,11 @@ pub fn read_document(window: WebviewWindow, path: PathBuf) -> Result<Opened, Str
     let bytes = std::fs::read(&real).map_err(|e| describe(&e))?;
     let content = String::from_utf8(bytes).map_err(|_| "文件不是 UTF-8 编码的文本".to_string())?;
     let id = file_identity(&real);
+    let display = portable_path(&real);
     remember_document(app, window.label(), &real, &content);
     with_win(app, window.label(), |w| w.file_id = id);
-    let position = app_state(app).store.lock().unwrap().position(&real);
-    Ok(Opened { path: portable_path(&real), bytes: content.len(), content, position, rewritten: false })
+    let position = app_state(app).store.lock().unwrap().position(&display);
+    Ok(Opened { path: display, bytes: content.len(), content, position, rewritten: false })
 }
 
 /// Windows `canonicalize()` returns a verbatim path (`\\?\C:\...`). The page's path
@@ -338,6 +340,29 @@ pub(crate) fn portable_path(path: &Path) -> PathBuf {
         Some(text) => PathBuf::from(strip_verbatim_prefix(text)),
         None => path.to_path_buf(),
     }
+}
+
+/// Normalised key for comparing paths in persisted lists (recent, pinned, reading positions).
+/// Strips Windows verbatim prefixes, unifies slashes, and folds case only on Windows drive/UNC
+/// paths so case-sensitive Linux paths stay distinct.
+pub(crate) fn normalized_path_key(path: &Path) -> String {
+    let portable = portable_path(path).to_string_lossy().into_owned();
+    let is_windows_path = portable.starts_with(r"\\")
+        || (portable.len() >= 2 && portable.as_bytes()[0].is_ascii_alphabetic() && portable.as_bytes()[1] == b':');
+    let forward = portable.replace('\\', "/");
+    let trimmed = if forward.len() > 1 && !(is_windows_path && forward.len() == 3 && forward.ends_with(":/")) {
+        forward.trim_end_matches('/')
+    } else {
+        forward.as_str()
+    };
+    if is_windows_path { trimmed.to_lowercase() } else { trimmed.to_string() }
+}
+
+pub(crate) fn same_portable_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    normalized_path_key(a) == normalized_path_key(b)
 }
 
 #[derive(Serialize)]
@@ -456,7 +481,7 @@ pub async fn save_as(window: WebviewWindow, content: String) -> Result<Option<Op
     // file_id must become this file's, or the next save still thinks it is editing the old one.
     with_win(&app, &label, |state| adopt_saved_document(state, &target));
     remember_document(&app, &label, &target, &content);
-    Ok(Some(Opened { path: target, bytes: content.len(), content, position: None, rewritten }))
+    Ok(Some(Opened { path: portable_path(&target), bytes: content.len(), content, position: None, rewritten }))
 }
 
 /// What a save is allowed to do. `force` answers a content conflict only.
@@ -819,13 +844,13 @@ pub fn list_dir(window: WebviewWindow, path: PathBuf) -> Result<Vec<Entry>, Stri
                 if !is_document(&target) {
                     return None;
                 }
-                return Some(Entry { name, path, is_dir: false });
+                return Some(Entry { name, path: portable_path(&path), is_dir: false });
             }
             let is_dir = kind.is_dir();
             if (is_dir && is_hidden(&name)) || (!is_dir && (name.starts_with('.') || !is_document(&path))) {
                 return None;
             }
-            Some(Entry { name, path, is_dir })
+            Some(Entry { name, path: portable_path(&path), is_dir })
         })
         .collect();
     entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
@@ -849,7 +874,7 @@ pub async fn list_documents(window: WebviewWindow, root: PathBuf) -> Vec<PathBuf
             match entry.file_type() {
                 Ok(t) if t.is_dir() && !is_hidden(&name) && depth < 12 => stack.push((path, depth + 1)),
                 Ok(t) if t.is_file() && !name.starts_with('.') && is_document(&path) => {
-                    found.push(path);
+                    found.push(portable_path(&path));
                     if found.len() >= MAX_LISTED_DOCUMENTS {
                         return found;
                     }
@@ -871,11 +896,12 @@ pub fn set_root(window: WebviewWindow, path: Option<PathBuf>) -> Result<(), Stri
     if path.as_ref().is_some_and(|path| !path.is_dir()) {
         return Err("不是文件夹".into());
     }
+    let display = path.as_ref().map(|p| portable_path(p));
     with_win(app, window.label(), |w| {
         w.root_canonical = path.as_ref().and_then(|p| std::fs::canonicalize(p).ok());
-        w.root = path.clone();
+        w.root = display.clone();
     });
-    if let Some(path) = &path {
+    if let Some(path) = &display {
         app_state(app).store.lock().unwrap().add_recent_folder(path);
     }
     watch::update(app, window.label());
@@ -893,7 +919,7 @@ pub fn create_document(window: WebviewWindow, dir: PathBuf) -> Result<PathBuf, S
         let name = if i == 1 { "未命名.md".to_string() } else { format!("未命名 {i}.md") };
         let path = dir.join(name);
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(_) => return Ok(path),
+            Ok(_) => return Ok(portable_path(&path)),
             Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(describe(&err)),
         }
@@ -925,7 +951,7 @@ pub fn rename_path(window: WebviewWindow, path: PathBuf, name: String) -> Result
     if target == path {
         return Ok(portable_path(&path));
     }
-    if target.exists() {
+    if target.exists() && !is_case_only_same_file(&path, &target) {
         return Err("已存在同名文件".into());
     }
     std::fs::rename(&path, &target).map_err(|e| describe(&e))?;
@@ -936,12 +962,22 @@ pub fn rename_path(window: WebviewWindow, path: PathBuf, name: String) -> Result
         let opened = w.doc_canonical.as_ref().or(w.doc.as_ref());
         if let Some(doc) = opened.and_then(|doc| renamed_path(doc, &path, &target)) {
             w.doc_canonical = std::fs::canonicalize(&doc).ok();
-            w.doc = Some(doc);
+            w.doc = Some(portable_path(&doc));
         }
     });
     app_state(app).store.lock().unwrap().rename_path(&path, &target);
     watch::update(app, label);
     Ok(portable_path(&target))
+}
+
+/// True when `target` differs from `path` only in letter case and points to the same file
+/// (e.g. `note.md` → `Note.md` on Windows NTFS / macOS APFS). Hardlinks with different names
+/// on Linux still return false so they are never silently overwritten.
+fn is_case_only_same_file(path: &Path, target: &Path) -> bool {
+    let case_only = path.file_name().zip(target.file_name()).is_some_and(|(a, b)| {
+        a != b && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    });
+    case_only && file_identity(path).zip(file_identity(target)).is_some_and(|(a, b)| a == b)
 }
 
 pub(crate) fn renamed_path(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
@@ -1304,6 +1340,13 @@ mod tests {
         assert_eq!(strip_verbatim_prefix(r"\\?\UNC\server\share\note.md"), r"\\server\share\note.md");
         assert_eq!(strip_verbatim_prefix("/tmp/note.md"), "/tmp/note.md");
         assert_eq!(portable_path(Path::new("/tmp/note.md")), PathBuf::from("/tmp/note.md"));
+    }
+
+    #[test]
+    fn portable_path_equality_handles_windows_verbatim_and_linux_case() {
+        assert!(same_portable_path(Path::new(r"\\?\C:\Docs\Note.md"), Path::new(r"C:\docs\note.md")));
+        assert!(same_portable_path(Path::new(r"\\?\UNC\Server\Share\a.md"), Path::new(r"\\server\share\A.md")));
+        assert!(!same_portable_path(Path::new("/home/u/Docs/note.md"), Path::new("/home/u/docs/note.md")));
     }
 
     #[test]

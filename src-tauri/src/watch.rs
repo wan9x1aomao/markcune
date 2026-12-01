@@ -57,7 +57,7 @@ fn deliver(app: &AppHandle, label: &str, paths: BTreeSet<PathBuf>) {
             let changed = canonical(path);
             if let Some(parent) = changed.parent() {
                 if let Ok(rest) = parent.strip_prefix(&root_canonical) {
-                    dirs.insert(root.join(rest));
+                    dirs.insert(crate::files::portable_path(&root.join(rest)));
                 }
             }
         }
@@ -93,8 +93,10 @@ pub fn update(app: &AppHandle, label: &str) {
         if let Some(root) = &w.root {
             let _ = watcher.watch(root, RecursiveMode::Recursive);
         }
-        if let Some(dir) = w.doc.as_ref().and_then(|d| d.parent()) {
-            let inside_root = w.root.as_ref().is_some_and(|root| dir.starts_with(root));
+        let doc_parent = w.doc_canonical.as_ref().or(w.doc.as_ref()).and_then(|d| d.parent());
+        if let Some(dir) = doc_parent {
+            let root_ref = w.root_canonical.as_ref().or(w.root.as_ref());
+            let inside_root = root_ref.is_some_and(|root| dir.starts_with(root));
             if !inside_root {
                 let _ = watcher.watch(dir, RecursiveMode::NonRecursive);
             }

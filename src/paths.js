@@ -27,6 +27,28 @@ function normalized(path) {
   return /^[a-z]:/i.test(forward) || portable.startsWith('\\\\') ? forward.toLowerCase() : forward;
 }
 
+/** Map/Set key for a path: case-insensitive on Windows drive/UNC paths, case-sensitive on POSIX (Linux). */
+export function pathKey(path) {
+  return normalized(path);
+}
+
+/** Resolves `.` and `..` segments while preserving POSIX root `/` and Windows UNC `//server/share` prefixes. */
+export function normalizePath(path) {
+  const portable = portablePath(path);
+  const forward = portable.replace(/\\/g, '/');
+  const unc = forward.startsWith('//');
+  const parts = [];
+  for (const part of forward.split('/')) {
+    if (part === '..') {
+      if (parts.length > (unc ? 2 : 0)) parts.pop();
+    } else if (part !== '.' && part !== '') {
+      parts.push(part);
+    }
+  }
+  if (unc) return '//' + parts.join('/');
+  return (forward.startsWith('/') ? '/' : '') + parts.join('/');
+}
+
 export function samePath(a, b) {
   return a != null && b != null && normalized(a) === normalized(b);
 }

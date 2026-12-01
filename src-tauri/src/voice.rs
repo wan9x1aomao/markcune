@@ -133,6 +133,17 @@ fn spawn() -> Result<Session, String> {
                     None,
                 )
             }
+            cpal::SampleFormat::I32 => {
+                let sink = Arc::clone(&sink);
+                device.build_input_stream(
+                    &config,
+                    move |data: &[i32], _: &cpal::InputCallbackInfo| {
+                        mix(data.iter().map(|s| *s as f32 / 2_147_483_648.0), channels, &sink)
+                    },
+                    |error| eprintln!("录音出错: {error}"),
+                    None,
+                )
+            }
             other => {
                 let _ = ready_tx.send(Err(format!("麦克风输出格式不支持：{other:?}")));
                 return;
@@ -303,12 +314,20 @@ pub fn voice_configure(app: AppHandle, base_url: Option<String>, model: Option<S
 // ---------------------------------------------------------------- 命令
 
 #[tauri::command]
-pub fn voice_start() -> Result<Value, String> {
+pub async fn voice_start() -> Result<Value, String> {
     if session().lock().unwrap().is_some() {
         return Err("已经在录音了".into());
     }
-    let started = spawn()?;
-    *session().lock().unwrap() = Some(started);
+    let started = tauri::async_runtime::spawn_blocking(spawn)
+        .await
+        .map_err(|_| "无法启动录音线程".to_string())??;
+    let mut slot = session().lock().unwrap();
+    if slot.is_some() {
+        drop(slot);
+        finish(started);
+        return Err("已经在录音了".into());
+    }
+    *slot = Some(started);
     Ok(json!({ "ok": true }))
 }
 
@@ -344,9 +363,9 @@ pub async fn voice_stop(app: AppHandle) -> Result<String, String> {
 }
 
 #[tauri::command]
-pub fn voice_cancel() -> Result<(), String> {
+pub async fn voice_cancel() -> Result<(), String> {
     if let Some(session) = take_session() {
-        finish(session);
+        let _ = tauri::async_runtime::spawn_blocking(move || finish(session)).await;
     }
     Ok(())
 }

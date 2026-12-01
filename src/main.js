@@ -23,7 +23,7 @@ import { downloadNotice } from './notices.js';
 import { createOutline } from './outline.js';
 import { createPanelLayout } from './panel-layout.js';
 import { openPalette } from './palette.js';
-import { basename, dirname, isInside, portablePath, relative, samePath, splitExtension } from './paths.js';
+import { basename, dirname, isInside, normalizePath, portablePath, relative, samePath, splitExtension } from './paths.js';
 import { isRemoteImage } from './remote-image.js';
 import { installShortcuts } from './shortcuts.js';
 import { createSidebar } from './sidebar.js';
@@ -305,16 +305,7 @@ const REMOTE_PLACEHOLDER =
   encodeURIComponent(
     '<svg xmlns="http://www.w3.org/2000/svg" width="480" height="88"><rect width="100%" height="100%" rx="8" fill="#f4f5f7"/><text x="24" y="52" font-family="sans-serif" font-size="15" fill="#8a909c">网络图片未加载</text></svg>',
   );
-const WINDOWS_ABSOLUTE = /^[a-z]:[\\/]/i;
-
-function normalizePath(path) {
-  const parts = [];
-  for (const part of path.replace(/\\/g, '/').split('/')) {
-    if (part === '..') parts.pop();
-    else if (part !== '.' && part !== '') parts.push(part);
-  }
-  return (path.startsWith('/') ? '/' : '') + parts.join('/');
-}
+const WINDOWS_ABSOLUTE = /^(?:[a-z]:[\\/]|\\\\[^\\/]+[\\/])/i;
 
 /** Asset URLs handed to the page, mapped back to the image file (for HTML export). */
 const imageSources = new Map();

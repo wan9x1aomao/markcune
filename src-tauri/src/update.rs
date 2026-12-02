@@ -1,11 +1,13 @@
-//! In-app updates. The update URL is baked in at build time from `MDPAD_UPDATE_ENDPOINT`.
-//! `scripts/release.sh` and `.github/workflows/build.yml` export `UPDATE_ENDPOINT` from
-//! `scripts/release.conf` before `tauri build`; `build.rs` makes Cargo rebuild when that
-//! variable changes. `tauri.conf.json` has the public key and no `endpoints` entry, so this
-//! constant is the only URL. Builds without it report that updates are not configured.
+//! In-app updates. The update URLs are baked in at build time from `MDPAD_UPDATE_ENDPOINT`
+//! (comma-separated, tried in order). `scripts/release.sh` and `.github/workflows/build.yml`
+//! export `UPDATE_ENDPOINT` from `scripts/release.conf` before `tauri build`; `build.rs` makes
+//! Cargo rebuild when that variable changes. `tauri.conf.json` has the public key and no
+//! `endpoints` entry, so this constant is the only source of URLs. Builds without it report that
+//! updates are not configured.
 //!
-//! The release endpoint is GitHub's `releases/latest/download/latest.json`. Fetching it, and
-//! fetching each package URL in the manifest, answers with two 302s: first to
+//! Primary endpoint is the official site mirror (`https://wsmknows.top/markcune/latest.json`, fast
+//! direct HTTPS with `Cache-Control: no-cache`). Fallback endpoint is GitHub's
+//! `releases/latest/download/latest.json`, which answers with two 302s: first to
 //! `/releases/download/<tag>/<file>`, then to `release-assets.githubusercontent.com`.
 //! tauri-plugin-updater 2.13 builds its client with `reqwest::ClientBuilder::new()` and does
 //! not change the redirect policy, so reqwest follows up to 10 redirects by default. A draft
@@ -14,15 +16,20 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, Url, WebviewWindow};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
 use crate::state::app_state;
 
 const ENDPOINT: Option<&str> = option_env!("MDPAD_UPDATE_ENDPOINT");
+/// Per-endpoint timeout for fetching the tiny `latest.json` manifest so a stalled primary
+/// fails over promptly to the fallback endpoint. Cleared on the returned `Update` so large
+/// installer downloads are never cut off by this short limit.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// How long a *successful* check silences the next automatic one. Half an hour: the check is one
 /// small JSON request, and a release should surface while the person is still working. It used to
@@ -60,16 +67,49 @@ pub struct UpdateState {
     available: Mutex<Option<Update>>,
     downloaded: Mutex<Option<(Update, Staged)>>,
     install_on_exit: AtomicBool,
-    /// One check in flight at a time: launch, window focus and the manual entry all land here.
+    /// One automatic check in flight at a time: startup preflight, launch check, and focus nudges.
     checking: AtomicBool,
+    /// Each cold launch runs one immediate check regardless of a previous session's 30-min stamp.
+    startup_checked: AtomicBool,
 }
 
-#[derive(Serialize)]
+struct CheckingGuard<'a>(&'a AtomicBool);
+impl Drop for CheckingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateInfo {
     version: String,
     current_version: String,
     notes: Option<String>,
+}
+
+fn update_info(update: &Update) -> UpdateInfo {
+    UpdateInfo {
+        version: update.version.clone(),
+        current_version: update.current_version.clone(),
+        notes: update.body.clone(),
+    }
+}
+
+fn parse_endpoints(raw: &str) -> Result<Vec<Url>, String> {
+    let mut urls = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let url = trimmed.parse::<Url>().map_err(fail("更新地址无效"))?;
+        urls.push(url);
+    }
+    if urls.is_empty() {
+        return Err("更新地址无效".to_string());
+    }
+    Ok(urls)
 }
 
 /// What 设置 › 关于 shows: the answer to "is this thing even checking?".
@@ -120,75 +160,117 @@ fn remember(app: &AppHandle, entries: &[(&str, Value)]) {
     store.save();
 }
 
-/// Builds the updater and asks the endpoint. Nothing here touches the settings, so the caller can
-/// decide what a failure means.
+/// Builds the updater and asks the endpoints in order. Nothing here touches the settings, so the
+/// caller can decide what a failure means.
 async fn fetch(app: &AppHandle) -> Result<Option<Update>, String> {
     let endpoint = ENDPOINT.ok_or_else(|| "当前版本暂不支持在线更新".to_string())?;
-    let url = endpoint.parse().map_err(fail("更新地址无效"))?;
+    let urls = parse_endpoints(endpoint)?;
     let updater = app
         .updater_builder()
-        .endpoints(vec![url])
+        .timeout(CHECK_TIMEOUT)
+        .endpoints(urls)
         .and_then(|builder| builder.build())
         .map_err(fail("无法检查更新"))?;
-    updater.check().await.map_err(fail("暂时无法获取更新信息，请稍后再试"))
+    let mut update = updater.check().await.map_err(fail("暂时无法获取更新信息，请稍后再试"))?;
+    if let Some(found) = update.as_mut() {
+        // Keep manifest checks snappy without capping large installer downloads.
+        found.timeout = None;
+    }
+    Ok(update)
+}
+
+fn record_auto_result(app: &AppHandle, outcome: Result<Option<Update>, String>) -> Option<UpdateInfo> {
+    match outcome {
+        Ok(update) => {
+            let info = update.as_ref().map(update_info);
+            *app.state::<UpdateState>().available.lock().unwrap() = update;
+            remember(
+                app,
+                &[
+                    (KEY_LAST_OK, json!(now_ms())),
+                    (KEY_LAST_FAIL, json!(0)),
+                    (KEY_LAST_ERROR, json!("")),
+                ],
+            );
+            info
+        }
+        Err(message) => {
+            remember(
+                app,
+                &[(KEY_LAST_FAIL, json!(now_ms())), (KEY_LAST_ERROR, json!(message))],
+            );
+            eprintln!("update: 自动检查失败：{message}");
+            None
+        }
+    }
+}
+
+/// Starts one update check in the background as soon as the app boots, in parallel with WebView
+/// startup. By the time the first window renders, the fast mirror check has usually already
+/// answered and cached `available` (or emits `update-available` as soon as it finishes).
+pub fn start_background_check(app: AppHandle) {
+    if ENDPOINT.is_none() {
+        return;
+    }
+    let state = app.state::<UpdateState>();
+    if state.startup_checked.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    if state.checking.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let _guard = CheckingGuard(&app.state::<UpdateState>().checking);
+        let outcome = fetch(&app).await;
+        if let Some(info) = record_auto_result(&app, outcome) {
+            let _ = app.emit("update-available", &info);
+        }
+    });
 }
 
 /// Looks for a newer version.
 ///
 /// `automatic` is the quiet path: nothing is shown on failure, but the reason is remembered so
-/// 设置 › 关于 can say what went wrong. It is rate limited — half an hour after a check that got
-/// an answer, ten minutes after one that did not. The manual path (`automatic: false`) always runs
-/// and returns the error to the caller, who shows it.
+/// 设置 › 关于 can say what went wrong. The first check of each app launch runs immediately
+/// without waiting on the previous session's 30-minute stamp; later in-session checks remain rate
+/// limited (half an hour after an answer, ten minutes after a failure). The manual path
+/// (`automatic: false`) always runs fresh and returns any error to the caller.
 #[tauri::command]
 pub async fn check_update(app: AppHandle, automatic: bool) -> Result<Option<UpdateInfo>, String> {
     if automatic {
         if ENDPOINT.is_none() {
             return Ok(None);
         }
-        let now = now_ms();
-        if !auto_check_due(now, stored_ms(&app, KEY_LAST_OK), stored_ms(&app, KEY_LAST_FAIL)) {
-            return Ok(None);
+        if let Some(info) = app.state::<UpdateState>().available.lock().unwrap().as_ref().map(update_info) {
+            return Ok(Some(info));
         }
-    }
-    if app.state::<UpdateState>().checking.swap(true, Ordering::Relaxed) {
-        return Ok(None);
-    }
-
-    let outcome = fetch(&app).await;
-    app.state::<UpdateState>().checking.store(false, Ordering::Relaxed);
-
-    let update = match outcome {
-        Ok(update) => update,
-        Err(message) => {
-            if !automatic {
-                return Err(message);
+        let state = app.state::<UpdateState>();
+        let cold_start = !state.startup_checked.swap(true, Ordering::Relaxed);
+        if !cold_start {
+            let now = now_ms();
+            if !auto_check_due(now, stored_ms(&app, KEY_LAST_OK), stored_ms(&app, KEY_LAST_FAIL)) {
+                return Ok(None);
             }
-            // Keep the reason around and wait a little before asking again.
-            remember(
-                &app,
-                &[(KEY_LAST_FAIL, json!(now_ms())), (KEY_LAST_ERROR, json!(message))],
-            );
-            eprintln!("update: 自动检查失败：{message}");
+        }
+        if state.checking.swap(true, Ordering::Relaxed) {
             return Ok(None);
         }
-    };
-
-    let info = update.as_ref().map(|u| UpdateInfo {
-        version: u.version.clone(),
-        current_version: u.current_version.clone(),
-        notes: u.body.clone(),
-    });
-    *app.state::<UpdateState>().available.lock().unwrap() = update;
-    if automatic {
-        remember(
-            &app,
-            &[
-                (KEY_LAST_OK, json!(now_ms())),
-                (KEY_LAST_FAIL, json!(0)),
-                (KEY_LAST_ERROR, json!("")),
-            ],
-        );
+        let _guard = CheckingGuard(&state.checking);
+        let outcome = fetch(&app).await;
+        return Ok(record_auto_result(&app, outcome));
     }
+
+    let update = fetch(&app).await?;
+    let info = update.as_ref().map(update_info);
+    *app.state::<UpdateState>().available.lock().unwrap() = update;
+    remember(
+        &app,
+        &[
+            (KEY_LAST_OK, json!(now_ms())),
+            (KEY_LAST_FAIL, json!(0)),
+            (KEY_LAST_ERROR, json!("")),
+        ],
+    );
     Ok(info)
 }
 
@@ -387,5 +469,21 @@ mod tests {
         assert!(!is_staged_update("state.json"));
         assert!(!is_staged_update("1700000000000-0.md"));
         assert!(!is_staged_update("update-notes.txt"));
+    }
+
+    #[test]
+    fn parses_primary_and_fallback_endpoints_in_order() {
+        let urls = parse_endpoints(
+            "https://wsmknows.top/markcune/latest.json, https://github.com/wan9x1aomao/markcune/releases/latest/download/latest.json ",
+        )
+        .unwrap();
+        assert_eq!(urls.len(), 2);
+        assert_eq!(urls[0].as_str(), "https://wsmknows.top/markcune/latest.json");
+        assert_eq!(
+            urls[1].as_str(),
+            "https://github.com/wan9x1aomao/markcune/releases/latest/download/latest.json"
+        );
+        assert!(parse_endpoints("   ,  ").is_err());
+        assert!(parse_endpoints("not-a-url").is_err());
     }
 }

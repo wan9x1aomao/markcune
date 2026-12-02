@@ -1113,6 +1113,9 @@ fn main() {
             // A downloaded installer lives in a temp file; one left by a session that ended without
             // installing it is dead weight from the previous version.
             update::clean_staging(app.handle());
+            // Start checking for updates immediately in the background while the first WebView boots
+            // so a new release modal can appear as soon as the window opens.
+            update::start_background_check(app.handle().clone());
             Ok(())
         })
         .on_window_event(on_window_event)

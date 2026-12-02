@@ -2003,6 +2003,7 @@ const updater = createUpdater($('update-banner'), {
     await save();
     rememberPosition();
   },
+  onClose: () => app.editor?.focus(),
 });
 
 // A window left open for days never runs the launch check twice, so look again whenever the user
@@ -2242,8 +2243,9 @@ updateTitle();
 renderTabBar();
 updateGuard();
 app.editor.focus();
-// Look for updates once, a little after startup, so opening the app stays fast.
-setTimeout(() => updater.check(true), 5000);
+// Check immediately on launch: Rust starts a mirror-first background check during app setup,
+// so an available release opens the centered update modal right away.
+updater.recheck();
 
 // Lets tests/scenarios.sh drive the editor through ProseMirror's own input handling.
 window.__mdpadDebug = app;

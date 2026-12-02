@@ -80,6 +80,7 @@ export function installSmoothCaret({ getEditor = () => null } = {}) {
   let idleTimer = 0;
   let scrollHoldTimer = 0;
   let scrolling = false;
+  let pointerSelecting = false;
   let pendingInstant = false;
 
   const isOccludedByModal = (target) => {
@@ -101,8 +102,8 @@ export function installSmoothCaret({ getEditor = () => null } = {}) {
     }
   };
 
-  const hideCaret = ({ keepHostRef = false } = {}) => {
-    if (activeHost) clearHostAttr(activeHost);
+  const hideCaret = ({ keepHostRef = false, keepHostAttr = false } = {}) => {
+    if (activeHost && !keepHostAttr) clearHostAttr(activeHost);
     if (!keepHostRef) {
       activeHost = null;
       lastRenderedHost = null;
@@ -364,7 +365,10 @@ export function installSmoothCaret({ getEditor = () => null } = {}) {
       : measureContentEditableCaret(target);
 
     if (!measured) {
-      hideCaret({ keepHostRef: true });
+      // Keep `data-smooth-caret="active"` on the focused editor when hiding for a range selection:
+      // toggling that attribute on `.ProseMirror` forces a full-document style recalc mid-drag.
+      const keepAttr = activeHost === target && !reducedMotionMql?.matches;
+      hideCaret({ keepHostRef: true, keepHostAttr: keepAttr });
       return;
     }
 
@@ -431,9 +435,31 @@ export function installSmoothCaret({ getEditor = () => null } = {}) {
   const onInput = () => scheduleUpdate({ followUp: true });
   const onKeyDown = () => scheduleUpdate({ followUp: true });
   const onKeyUp = () => scheduleUpdate({ followUp: false });
-  const onPointerUp = () => scheduleUpdate({ followUp: true });
+  const onPointerDown = (event) => {
+    if (event.button !== 0) return;
+    if (!resolveSmoothCaretTarget(event.target)) return;
+    pointerSelecting = true;
+    // Snap immediately on mouse clicks instead of gliding 82ms behind the user's pointer.
+    scheduleUpdate({ instant: true, followUp: false });
+  };
+  const onPointerUp = () => {
+    const wasPointer = pointerSelecting;
+    pointerSelecting = false;
+    scheduleUpdate({ instant: wasPointer, followUp: true });
+  };
+  const onPointerCancel = () => {
+    pointerSelecting = false;
+  };
   const onSelectionChange = () => {
-    if (resolveSmoothCaretTarget(document.activeElement)) scheduleUpdate({ followUp: false });
+    if (!resolveSmoothCaretTarget(document.activeElement)) return;
+    const sel = window.getSelection?.();
+    if (pointerSelecting && sel && !sel.isCollapsed) {
+      // During an active mouse drag selection, hide the overlay caret in O(1) without touching
+      // `.ProseMirror` attributes or forcing synchronous layout measurements on every frame.
+      if (visible) hideCaret({ keepHostRef: true, keepHostAttr: true });
+      return;
+    }
+    scheduleUpdate({ instant: pointerSelecting, followUp: false });
   };
   const onComposition = () => scheduleUpdate({ followUp: true });
   const onScrollOrResize = () => {
@@ -468,7 +494,9 @@ export function installSmoothCaret({ getEditor = () => null } = {}) {
   document.addEventListener('input', onInput, true);
   document.addEventListener('keydown', onKeyDown, true);
   document.addEventListener('keyup', onKeyUp, true);
+  document.addEventListener('pointerdown', onPointerDown, true);
   document.addEventListener('pointerup', onPointerUp, true);
+  document.addEventListener('pointercancel', onPointerCancel, true);
   document.addEventListener('selectionchange', onSelectionChange);
   document.addEventListener('compositionstart', onComposition, true);
   document.addEventListener('compositionupdate', onComposition, true);
@@ -490,7 +518,9 @@ export function installSmoothCaret({ getEditor = () => null } = {}) {
     document.removeEventListener('input', onInput, true);
     document.removeEventListener('keydown', onKeyDown, true);
     document.removeEventListener('keyup', onKeyUp, true);
+    document.removeEventListener('pointerdown', onPointerDown, true);
     document.removeEventListener('pointerup', onPointerUp, true);
+    document.removeEventListener('pointercancel', onPointerCancel, true);
     document.removeEventListener('selectionchange', onSelectionChange);
     document.removeEventListener('compositionstart', onComposition, true);
     document.removeEventListener('compositionupdate', onComposition, true);

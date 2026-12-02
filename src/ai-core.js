@@ -22,7 +22,14 @@ let status = { ...none };
 let rewriteSeq = 0;
 const listeners = new Set();
 
+function syncBodyState() {
+  if (typeof document !== 'undefined' && document.body) {
+    document.body.classList.toggle('ai-ready', status.mode !== 'none');
+  }
+}
+
 function emit() {
+  syncBodyState();
   for (const fn of listeners) fn(status);
 }
 

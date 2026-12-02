@@ -211,7 +211,8 @@ export function openSourceSkillMenu(view, anchor) {
   const sel = view.state.selection.main;
   const from = sel.from;
   const to = sel.to;
-  const items = allSkills().map((skill) => ({
+  const sample = from < to ? view.state.sliceDoc(from, to) : '';
+  const items = allSkills(sample).map((skill) => ({
     label: skill.label,
     hint: skill.hint,
     run: () => proposeSourceRange(view, from, to, skill.instruction, skill.label, { light: Boolean(skill.light) }),
@@ -230,39 +231,95 @@ export function installSourceAiActions(view) {
   button.type = 'button';
   button.className = 'ai-pick';
   button.title = '用 AI 改写选中的文字';
-  button.textContent = 'AI';
+  button.textContent = '✦ AI';
   button.hidden = true;
   document.body.appendChild(button);
 
+  let pointerDown = false;
+  let dragging = false;
+
   const hide = () => {
     button.hidden = true;
+    button.classList.remove('ai-pick-banner');
+  };
+
+  const endDrag = () => {
+    if (!pointerDown && !dragging) return;
+    pointerDown = false;
+    dragging = false;
+    refresh();
+  };
+
+  const onPointerDown = (event) => {
+    if (event.button !== 0 || !view.dom.contains(event.target)) return;
+    pointerDown = true;
+    dragging = false;
+    hide();
+  };
+
+  const onPointerMove = (event) => {
+    if (!pointerDown) return;
+    if ((event.buttons & 1) === 0) {
+      endDrag();
+      return;
+    }
+    dragging = true;
+    hide();
   };
 
   const place = () => {
-    if (!ai.available() || !view.hasFocus) return hide();
+    if (dragging || !ai.available() || !view.hasFocus) return hide();
     const sel = view.state.selection.main;
     if (sel.empty) return hide();
+    const paneRect = view.dom.getBoundingClientRect();
+    const isAll = sel.from === 0 && sel.to >= view.state.doc.length && view.state.doc.length > 0;
+    if (isAll) {
+      button.classList.add('ai-pick-banner');
+      button.hidden = false;
+      const bw = button.offsetWidth || 56;
+      const centerX = paneRect.left + paneRect.width / 2 - bw / 2;
+      button.style.left = `${Math.max(12, Math.min(centerX, window.innerWidth - bw - 12))}px`;
+      button.style.top = `${Math.max(54, paneRect.top + 12)}px`;
+      return;
+    }
     let box;
     try {
-      box = view.coordsAtPos(sel.to);
+      box = view.coordsAtPos(sel.from);
     } catch {
-      return hide();
+      box = null;
     }
-    if (!box || box.bottom < 0 || box.top > window.innerHeight) return hide();
+    const inView = box && box.bottom >= paneRect.top && box.top <= paneRect.bottom;
+    if (!inView) {
+      button.classList.add('ai-pick-banner');
+      button.hidden = false;
+      const bw = button.offsetWidth || 56;
+      const centerX = paneRect.left + paneRect.width / 2 - bw / 2;
+      button.style.left = `${Math.max(12, Math.min(centerX, window.innerWidth - bw - 12))}px`;
+      button.style.top = `${Math.max(54, paneRect.top + 12)}px`;
+      return;
+    }
+    button.classList.remove('ai-pick-banner');
     button.hidden = false;
-    button.style.left = `${Math.min(box.right + 6, window.innerWidth - 44)}px`;
-    button.style.top = `${Math.min(box.bottom - 24, window.innerHeight - 32)}px`;
+    const bw = button.offsetWidth || 52;
+    const bh = button.offsetHeight || 26;
+    button.style.left = `${Math.max(12, Math.min(box.left, window.innerWidth - bw - 12))}px`;
+    button.style.top = `${Math.max(paneRect.top + 8, Math.min(box.top - bh - 8, window.innerHeight - bh - 12))}px`;
   };
 
   let frame = 0;
   const refresh = () => {
+    if (dragging) return;
     cancelAnimationFrame(frame);
     frame = requestAnimationFrame(place);
   };
 
+  document.addEventListener('pointerdown', onPointerDown, true);
+  document.addEventListener('pointermove', onPointerMove, true);
+  window.addEventListener('pointerup', endDrag, true);
+  window.addEventListener('pointercancel', endDrag, true);
+  window.addEventListener('blur', endDrag);
   document.addEventListener('selectionchange', refresh);
   view.dom.addEventListener('keyup', refresh);
-  view.dom.addEventListener('mouseup', refresh);
   window.addEventListener('scroll', refresh, { capture: true, passive: true });
   window.addEventListener('resize', refresh);
   const stopWatching = onAiChange(refresh);
@@ -276,10 +333,15 @@ export function installSourceAiActions(view) {
 
   return {
     destroy() {
+      endDrag();
       activeCleanup?.(true);
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('pointermove', onPointerMove, true);
+      window.removeEventListener('pointerup', endDrag, true);
+      window.removeEventListener('pointercancel', endDrag, true);
+      window.removeEventListener('blur', endDrag);
       document.removeEventListener('selectionchange', refresh);
       view.dom.removeEventListener('keyup', refresh);
-      view.dom.removeEventListener('mouseup', refresh);
       window.removeEventListener('scroll', refresh, { capture: true });
       window.removeEventListener('resize', refresh);
       stopWatching();

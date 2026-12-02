@@ -23,7 +23,7 @@ import { AllSelection, NodeSelection, Plugin, PluginKey, Selection, TextSelectio
 import { $prose, callCommand, replaceAll } from '@milkdown/kit/utils';
 import { ghostControls, ghostFeature, reset as resetGhost } from './ai-ghost.js';
 import { proposalFeature } from './ai-proposal.js';
-import { slashItems } from './ai-skills.js';
+import { openSkillMenu, slashItems } from './ai-skills.js';
 import { createLazy, lazyController } from './lazy.js';
 import { readingBlock, restoreReadingPosition } from './reading-position.js';
 import { columnResizingPlugin, resizableTable } from './table.js';
@@ -486,6 +486,24 @@ export async function createRichEditor(options) {
         codeLabel: '行内代码',
         latexLabel: '行内公式',
         linkLabel: '链接',
+        buildToolbar: (builder) => {
+          builder.getGroup('function')?.addItem('ai', {
+            icon: AI_ICON,
+            label: 'AI 改写',
+            active: () => false,
+            onRun: (ctx) => {
+              const editorView = ctx.get(editorViewCtx);
+              const btn = root.querySelector('.milkdown-toolbar [data-toolbar-item="ai"]');
+              const box = btn?.getBoundingClientRect();
+              const anchor = box && box.width > 0
+                ? { x: box.left, y: box.bottom + 6, origin: 'top left' }
+                : undefined;
+              // Crepe invokes toolbar actions on `pointerdown`; defer past the paired `mousedown`
+              // so `showMenu`'s outside-mousedown listener never immediately closes the menu.
+              window.setTimeout(() => openSkillMenu(editorView, 'single', anchor), 0);
+            },
+          });
+        },
       },
       [Crepe.Feature.CodeMirror]: {
         theme: codeTheme(),
@@ -562,6 +580,25 @@ export async function createRichEditor(options) {
     warmTimer = warm(view.state.doc, 12) ? setTimeout(warmUp, 20) : null;
   }, 300);
 
+  // Preserve selection on mousedown for the toolbar AI button, and support synthetic `.click()` in tests.
+  const onToolbarMouseDown = (event) => {
+    if (event.target.closest?.('.milkdown-toolbar [data-toolbar-item="ai"]')) {
+      event.preventDefault();
+    }
+  };
+  const onToolbarClick = (event) => {
+    const btn = event.target.closest?.('.milkdown-toolbar [data-toolbar-item="ai"]');
+    if (!btn || document.querySelector('.popup-menu')) return;
+    const box = btn.getBoundingClientRect();
+    openSkillMenu(
+      view,
+      'single',
+      box.width > 0 ? { x: box.left, y: box.bottom + 6, origin: 'top left' } : undefined,
+    );
+  };
+  root.addEventListener('mousedown', onToolbarMouseDown, true);
+  root.addEventListener('click', onToolbarClick);
+
   // ⌘/Ctrl + click opens links in the browser.
   const onClick = (event) => {
     const link = event.target.closest?.('a[href]');
@@ -571,7 +608,29 @@ export async function createRichEditor(options) {
     }
   };
   root.addEventListener('click', onClick);
-  const labels = new MutationObserver(() => relabelLanguageButtons(root));
+  let labelFrame = 0;
+  const scheduleRelabel = () => {
+    if (labelFrame) return;
+    labelFrame = requestAnimationFrame(() => {
+      labelFrame = 0;
+      relabelLanguageButtons(root);
+    });
+  };
+  const labels = new MutationObserver((records) => {
+    for (const rec of records) {
+      const targetEl = rec.target?.nodeType === 1 ? rec.target : rec.target?.parentElement;
+      if (targetEl?.closest?.('.milkdown-code-block, .language-button')) {
+        scheduleRelabel();
+        return;
+      }
+      for (const node of rec.addedNodes) {
+        if (node.nodeType === 1 && (node.matches?.('.milkdown-code-block, .language-button') || node.querySelector?.('.language-button'))) {
+          scheduleRelabel();
+          return;
+        }
+      }
+    }
+  });
   labels.observe(root, { subtree: true, childList: true, characterData: true });
   relabelLanguageButtons(root);
 
@@ -731,6 +790,9 @@ export async function createRichEditor(options) {
       removeBlockPointerDrop?.();
       stopRestoringPosition();
       clearTimeout(warmTimer);
+      cancelAnimationFrame(labelFrame);
+      root.removeEventListener('mousedown', onToolbarMouseDown, true);
+      root.removeEventListener('click', onToolbarClick);
       root.removeEventListener('click', onClick);
       labels.disconnect();
       await crepe.destroy();

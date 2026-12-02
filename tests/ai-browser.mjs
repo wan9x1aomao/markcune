@@ -65,7 +65,12 @@ const fresh = async () => {
       undo: () => lab.editor.command('undo'),
       toast: () => document.getElementById('toast').textContent,
       ghost: () => document.querySelector('.ai-ghost'),
-      pick: () => document.querySelector('.ai-pick'),
+      pick: () => {
+        const tb = document.querySelector('.milkdown-toolbar');
+        const tbAi = tb && tb.dataset.show === 'true' ? tb.querySelector('[data-toolbar-item="ai"]') : null;
+        if (tbAi && getComputedStyle(tbAi).display !== 'none' && tbAi.getBoundingClientRect().width > 0) return tbAi;
+        return document.querySelector('.ai-pick');
+      },
       bar: () => document.querySelector('.ai-bar'),
       /* Dispatches a key on the editor the way a real press arrives, and reports interception. */
       key: (key, extra = {}) => {
@@ -672,13 +677,23 @@ try {
     window.__lab.select(${JSON.stringify(SELECTED)});
     await new Promise((r) => setTimeout(r, 300));
     const el = window.__t.pick();
-    return { exists: !!el, hidden: el?.hidden ?? null, hasFocus: window.__lab.view.hasFocus() };
+    const linkBtn = document.querySelector('.milkdown-toolbar [data-toolbar-item="link"]');
+    const floatingPick = document.querySelector('.ai-pick');
+    return {
+      exists: !!el,
+      hidden: el?.hidden ?? null,
+      inToolbar: !!el?.closest?.('.milkdown-toolbar'),
+      afterLink: !!(el && linkBtn && el.getBoundingClientRect().left >= linkBtn.getBoundingClientRect().right - 1),
+      floatingHidden: floatingPick ? floatingPick.hidden : true,
+      hasFocus: window.__lab.view.hasFocus(),
+    };
   })()`);
-  check('入口', '已配置时选区出现 AI 按钮', pickOn.exists === true && pickOn.hidden === false, JSON.stringify(pickOn));
+  check('入口', '已配置时 AI 按钮集成在选区浮动工具栏链接之后，不再另浮挡字',
+    pickOn.exists === true && pickOn.hidden === false && pickOn.inToolbar === true && pickOn.afterLink === true && pickOn.floatingHidden === true,
+    JSON.stringify(pickOn));
 
   // ============================== E. 浮标菜单 ==============================
-  // The menu used to open pinned to the window corner, because the button was hidden *before* it was
-  // measured — a hidden element reports a zero rect. Nothing had ever clicked that button.
+  // The menu opens cleanly anchored below the toolbar AI button (or fallback pill).
   const pillMenu = await run(`(async () => {
     await window.__t.status({ mode: 'direct', hasKey: true });
     window.__lab.view.focus();
@@ -699,15 +714,81 @@ try {
       padLeft: getComputedStyle(menu.querySelector('.item')).paddingLeft,
       title: menu.querySelector('.menu-title')?.textContent ?? null,
       items: [...menu.querySelectorAll('.item')].map((el) => el.querySelector('.label').textContent),
-      pillHidden: window.__t.pick().hidden,
+      floatingHidden: document.querySelector('.ai-pick')?.hidden ?? true,
     };
   })()`);
-  check('菜单', '菜单紧贴浮标，不跑到窗口角落', pillMenu.menu === true
+  check('菜单', '菜单紧贴工具栏 AI 按钮，不跑到窗口角落', pillMenu.menu === true
     && Math.abs(pillMenu.rect.left - pillMenu.pill.left) <= 2
-    && Math.abs(pillMenu.rect.top - (pillMenu.pill.bottom + 4)) <= 2, JSON.stringify(pillMenu));
-  check('菜单', '点开后浮标让位、菜单带标题', pillMenu.pillHidden === true && pillMenu.title === '改写选中文字', JSON.stringify(pillMenu));
+    && Math.abs(pillMenu.rect.top - (pillMenu.pill.bottom + 6)) <= 4, JSON.stringify(pillMenu));
+  check('菜单', '菜单带标题且不残留挡字浮标', pillMenu.floatingHidden === true && pillMenu.title === '改写选中文字', JSON.stringify(pillMenu));
   check('菜单', '没有为空勾选档留白', pillMenu.padLeft === '10px', `padding-left=${pillMenu.padLeft}`);
-  check('菜单', '八个内置技能都在', pillMenu.items?.length === 8 && pillMenu.items[0] === '润色', `${pillMenu.items?.length} 项`);
+  check('菜单', '八个内置技能都在，且中文选区自动显示「译成英文」',
+    pillMenu.items?.length === 8 && pillMenu.items[0] === '润色' && pillMenu.items.includes('译成英文'),
+    JSON.stringify(pillMenu.items));
+
+  // Smart bidirectional translation + Cmd+A top-center fallback + no mid-selection markdown marker jumps.
+  const smartTranslateAndSelectAll = await run(`(async () => {
+    document.querySelector('.popup-menu')?.remove();
+    const prevMd = window.__lab.md();
+    const { detectTranslateSkill } = await import('/ai-skills.js');
+    const enDetected = detectTranslateSkill('This paragraph explains how automatic translation works.');
+    const zhDetected = detectTranslateSkill('这段文字说明了 Markdown 和 https://example.com 的自动互译。');
+    const autoDetected = detectTranslateSkill('12345 ---');
+
+    // Open live menu on an English paragraph to confirm UI shows 「译成中文」.
+    window.__lab.setDoc('# Heading Title\\n\\nThis paragraph explains how automatic translation works in MarkCune.\\n');
+    await new Promise((r) => setTimeout(r, 250));
+    window.__lab.view.focus();
+    window.__lab.select('This paragraph explains how automatic translation works in MarkCune.');
+    await new Promise((r) => setTimeout(r, 300));
+    window.__t.pick().click();
+    await new Promise((r) => setTimeout(r, 200));
+    const enItems = [...document.querySelectorAll('.popup-menu .item .label')].map((el) => el.textContent);
+    document.querySelector('.popup-menu')?.remove();
+
+    // Selecting text inside a heading must NOT inject .md-marker (which used to jump text horizontally mid-drag).
+    window.__lab.select('Heading Title');
+    await new Promise((r) => setTimeout(r, 120));
+    const markersWhileSelected = document.querySelectorAll('.ProseMirror .md-marker').length;
+
+    // AllSelection (Cmd/Ctrl+A) on a multi-paragraph document puts the fallback AI button at the top-center of viewport.
+    const many = Array.from({ length: 40 }, (_, i) => '第 ' + (i + 1) + ' 段测试正文，用于验证全选时按钮留在视口顶部。').join('\\n\\n');
+    window.__lab.setDoc('# 顶部标题\\n\\n' + many + '\\n');
+    await new Promise((r) => setTimeout(r, 250));
+    const view = window.__lab.view;
+    view.focus();
+    view.dispatch(view.state.tr.setSelection(new window.__lab.AllSelection(view.state.doc)));
+    document.dispatchEvent(new Event('selectionchange'));
+    await new Promise((r) => setTimeout(r, 220));
+    const allPick = document.querySelector('.ai-pick');
+    const allRect = allPick ? allPick.getBoundingClientRect() : null;
+
+    // Restore original doc for subsequent tests.
+    window.__lab.setDoc(prevMd);
+    await new Promise((r) => setTimeout(r, 250));
+    return {
+      enDetected: enDetected.label,
+      zhDetected: zhDetected.label,
+      autoDetected: autoDetected.label,
+      enItems,
+      markersWhileSelected,
+      allVisible: !!(allPick && !allPick.hidden),
+      allTop: allRect ? Math.round(allRect.top) : null,
+      allInTopHalf: !!(allRect && allRect.top >= 40 && allRect.top < window.innerHeight * 0.35),
+    };
+  })()`);
+  check('菜单', '中英互译根据选中内容自动切换译成英文/译成中文',
+    smartTranslateAndSelectAll.enDetected === '译成中文'
+    && smartTranslateAndSelectAll.zhDetected === '译成英文'
+    && smartTranslateAndSelectAll.autoDetected === '中英互译'
+    && smartTranslateAndSelectAll.enItems.includes('译成中文'),
+    JSON.stringify(smartTranslateAndSelectAll));
+  check('选区体验', '拖选标题文字时不插入语法符号（避免文字左右跳动）',
+    smartTranslateAndSelectAll.markersWhileSelected === 0,
+    JSON.stringify(smartTranslateAndSelectAll));
+  check('入口', '全选长文档时 AI 按钮显示在视口顶部居中，不再掉到文档末尾',
+    smartTranslateAndSelectAll.allVisible === true && smartTranslateAndSelectAll.allInTopHalf === true,
+    JSON.stringify(smartTranslateAndSelectAll));
 
   // The other menu in the app does carry check marks; its gutter has to survive the change above.
   const toggleMenu = await run(`(async () => {

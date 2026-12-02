@@ -2511,6 +2511,65 @@ body.ai-pending .milkdown .milkdown-toolbar,
 body.ai-pending .ai-pick {
   display: none;
 }
+/* While actively dragging a selection with the mouse, keep floating toolbars quiet so they never
+   cause layout jitter or flash over lines the user is dragging across. */
+body.is-selecting .milkdown .milkdown-toolbar,
+body.is-selecting .ai-pick {
+  opacity: 0 !important;
+  pointer-events: none !important;
+  transition: none !important;
+}
+/* Integrated AI button at the end of Milkdown's selection formatting toolbar. */
+.milkdown .milkdown-toolbar [data-toolbar-item='ai'] {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: auto;
+  min-width: 52px;
+  padding: 0 9px 0 8px;
+  margin-left: 8px;
+  border-radius: var(--r-control);
+  color: var(--accent-text);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1;
+}
+.milkdown .milkdown-toolbar [data-toolbar-item='ai']::before {
+  content: '';
+  position: absolute;
+  left: -5px;
+  top: 50%;
+  width: 1px;
+  height: 18px;
+  transform: translateY(-50%);
+  background: var(--line);
+  pointer-events: none;
+}
+.milkdown .milkdown-toolbar [data-toolbar-item='ai']::after {
+  content: 'AI';
+  letter-spacing: 0.02em;
+}
+.milkdown .milkdown-toolbar [data-toolbar-item='ai'] .milkdown-icon {
+  width: 15px;
+  height: 15px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.milkdown .milkdown-toolbar [data-toolbar-item='ai'] svg {
+  width: 15px;
+  height: 15px;
+  fill: none !important;
+  stroke: currentColor;
+}
+.milkdown .milkdown-toolbar [data-toolbar-item='ai']:hover {
+  background: var(--accent-soft);
+}
+body:not(.ai-ready) .milkdown .milkdown-toolbar [data-toolbar-item='ai'] {
+  display: none !important;
+}
 .ai-bar-busy {
   color: var(--text-faint);
 }
@@ -2640,23 +2699,30 @@ body.ai-pending .ai-pick {
   animation: ai-stream-caret 0.9s ease-in-out infinite;
 }
 
-/* The small button that appears beside a selection. */
+/* The small fallback AI button (used for Cmd+A / AllSelection and Source Mode). */
 .ai-pick {
   position: fixed;
   z-index: 55;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 22px;
-  padding: 0 7px;
-  border-radius: 6px;
+  gap: 3px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--r-control);
   background: var(--surface);
   box-shadow: 0 0 0 1px var(--line-strong), var(--shadow-float);
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
   letter-spacing: 0.02em;
   color: var(--accent-text);
-  opacity: 0.92;
+  opacity: 0.96;
+}
+.ai-pick.ai-pick-banner {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: var(--r-control);
+  box-shadow: 0 0 0 1px var(--accent-soft), var(--shadow-pop);
 }
 .ai-pick:hover {
   opacity: 1;

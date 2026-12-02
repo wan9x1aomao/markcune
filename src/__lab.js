@@ -7,7 +7,7 @@ import { accept, acceptAll, focusProposal, propose, proposeEach, proposePrevious
 import { installReview } from './ai-review.js';
 import { allSkills, installAiActions, slashItems } from './ai-skills.js';
 import { createRichEditor } from './editor.js';
-import { TextSelection } from '@milkdown/kit/prose/state';
+import { AllSelection, TextSelection } from '@milkdown/kit/prose/state';
 import { contextOf, ghostKey } from './ai-ghost.js';
 import { createVoiceInput } from './voice.js';
 
@@ -46,6 +46,7 @@ window.__lab = {
   editor,
   view: editor.view,
   /** Exposed so a test can build a selection without resolving bare module specifiers in the page. */
+  AllSelection,
   TextSelection,
   md: () => editor.getMarkdown(),
   /** Replaces the document, so a case can start from an exact text instead of reloading the page. */

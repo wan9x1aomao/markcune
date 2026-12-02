@@ -52,8 +52,10 @@ export const markdownMarkers = $prose(
       key: new PluginKey('mdpad-markers'),
       props: {
         decorations(state) {
-          const { $from, $to } = state.selection;
-          if (!$from.sameParent($to) || !$from.parent.isTextblock) return null;
+          const { empty, $from, $to } = state.selection;
+          // Only reveal syntax markers when the caret is collapsed; inserting/removing marker spans
+          // mid-selection shifts the text horizontally right under the user's pointer while dragging.
+          if (!empty || !$from.sameParent($to) || !$from.parent.isTextblock) return null;
           const decorations = [];
           const parent = $from.parent;
           if (parent.type.name === 'heading') {

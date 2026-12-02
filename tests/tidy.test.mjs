@@ -1,6 +1,17 @@
 // Unit tests for src/tidy.js (pure functions). Run: node tests/tidy.test.mjs
 import assert from 'node:assert/strict';
-import { applyLabels, chunkLines, ruleLabels, sameWords, splitLines, tidyByRules, validateLabels } from '../src/tidy.js';
+import {
+  applyLabels,
+  chunkLines,
+  chunkNeedsAi,
+  normalizeChunkHeadings,
+  previewLineForAi,
+  ruleLabels,
+  sameWords,
+  splitLines,
+  tidyByRules,
+  validateLabels,
+} from '../src/tidy.js';
 
 const raw = `项目周报
 
@@ -140,3 +151,37 @@ for (let i = 0; i < 400; i++) {
   assert.equal(needsTidy(once), false, `random no re-tidy: ${JSON.stringify(doc)}`);
 }
 console.log(`invariants ok (${samples.length} samples + ${seen.size} random)`);
+
+// Fenced code blocks must never be altered by rules or mislabelled by AI.
+const withCode = '项目说明\n\n```js\nconst title = "hello";\n\n// comment\nreturn title;\n```\n\n1、第一步\n2、第二步';
+const tidiedCode = tidyByRules(withCode);
+assert.ok(tidiedCode.includes('```js\nconst title = "hello";\n\n// comment\nreturn title;\n```'), tidiedCode);
+assert.ok(sameWords(withCode, tidiedCode));
+
+// Even if AI labels an existing heading as `h2` or a numbered item as `ul`, applyLabels never doubles
+// markers (`## ##`) or trips the sameWords guard.
+const aiMislabelled = splitLines('## 已有章节\n1. 第一项\n```py\nprint("hi")\n```');
+const aiOut = applyLabels(aiMislabelled, ['h2', 'ul', 'keep', 'h1', 'keep']);
+assert.equal(aiOut, '## 已有章节\n\n- 第一项\n\n```py\nprint("hi")\n```\n');
+assert.ok(sameWords(aiMislabelled.join('\n'), aiOut));
+
+// Long-document helpers: line head/tail preview clipping, skipping structured chunks, demoting later h1.
+const giant = `开头：${'长'.repeat(5000)}结尾。`;
+const preview = previewLineForAi(giant);
+assert.ok(preview.startsWith('开头：') && preview.endsWith('结尾。'));
+assert.equal([...preview].length, 201);
+assert.equal(previewLineForAi('普通短句'), '普通短句');
+
+const structuredLines = splitLines('# 标题\n\n```js\nconst x = 1;\n```\n\n- 一项');
+assert.equal(chunkNeedsAi(structuredLines, ruleLabels(structuredLines), 0, structuredLines.length), false);
+const mixedLines = splitLines('未排版标题\n这是一段正文');
+assert.equal(chunkNeedsAi(mixedLines, ruleLabels(mixedLines), 0, mixedLines.length), true);
+
+assert.deepEqual(
+  normalizeChunkHeadings(['文档标题', '正文', '第二章', '正文'], ['h1', 'p', 'h1', 'p']),
+  ['h1', 'p', 'h2', 'p'],
+);
+assert.deepEqual(
+  normalizeChunkHeadings(['# 已有标题', '第二章'], ['keep', 'h1']),
+  ['keep', 'h2'],
+);

@@ -23,7 +23,7 @@ use crate::state::app_state;
 use crate::store::Store;
 
 const DEFAULT_BASE: &str = "https://wsmknows.top/markcune-ai/v1";
-const DEFAULT_MODEL: &str = "smart";
+const DEFAULT_MODEL: &str = "balanced";
 const DEFAULT_FAST_MODEL: &str = "fast";
 const BUILTIN_GEMINI_MODEL: &str = "gemini-3.8-flash-c-pg";
 const BUILTIN_PUBLIC_TOKEN: &str = "mc-public-v1";
@@ -989,13 +989,67 @@ pub async fn ai_test(app: AppHandle) -> Result<String, String> {
     Err("还没有配置 AI 服务".into())
 }
 
+/// Fetches selectable model IDs from the provider's OpenAI-compatible `GET /models` endpoint.
+#[tauri::command]
+pub async fn ai_models(
+    app: AppHandle,
+    base_url: Option<String>,
+    api_key: Option<String>,
+) -> Result<Vec<String>, String> {
+    let base = base_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| setting(&app, KEY_BASE))
+        .unwrap_or_else(|| DEFAULT_BASE.into());
+    if !acceptable_endpoint(&base) {
+        return Err("服务地址只支持 https，或本机/局域网 IP 的 http".into());
+    }
+    let key = api_key
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| setting(&app, KEY_SECRET))
+        .or_else(|| is_builtin_base(&base).then(|| format!("{BUILTIN_PUBLIC_TOKEN}:{}", device_id(&app))));
+    let url = format!("{}/models", base.trim_end_matches('/'));
+    let mut req = client().get(&url).timeout(Duration::from_secs(8));
+    if let Some(ref k) = key {
+        req = req.bearer_auth(k);
+    }
+    let response = req.send().await.map_err(|e| transport_message(&e))?;
+    let status = response.status().as_u16();
+    let text = response.text().await.map_err(|_| "无法读取模型列表".to_string())?;
+    let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    if !(200..300).contains(&status) {
+        return Err(read_error(&body, status));
+    }
+    let items = body
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| body.as_array())
+        .ok_or_else(|| "服务端未返回标准模型列表".to_string())?;
+    let mut models = Vec::new();
+    for item in items {
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .or_else(|| item.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(id) = id {
+            if !models.iter().any(|existing| existing == id) {
+                models.push(id.to_string());
+            }
+        }
+    }
+    Ok(models)
+}
+
 // ---------------------------------------------------------------- tidy (direct or gateway)
 
 const ALLOWED: [&str; 10] = ["h1", "h2", "h3", "ul", "ol", "quote", "p", "cont", "blank", "keep"];
 const MAX_LINES: usize = 400;
 const MAX_CHARS: usize = 30_000;
-/// One label per line, so a full chunk needs a fraction of this. Twice over is plenty of room.
-const MAX_LABEL_TOKENS: u32 = 2_048;
+/// Thinking models spend completion tokens before emitting JSON; 4096 matches gateway maxTokensCap.
+const MAX_LABEL_TOKENS: u32 = 4_096;
 const TIMEOUT_LABEL: u64 = 60;
 
 /// The line classifier, worded the same way as the gateway's, so both paths ask a model for the same
@@ -1066,9 +1120,30 @@ fn fit_labels(labels: Vec<String>, lines: &[String]) -> Option<Vec<String>> {
     Some(out)
 }
 
+async fn await_cancellable<T, F>(guard: &StreamGuard, fut: F) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
+    if guard.is_cancelled() {
+        return Err("已取消".into());
+    }
+    let result = fut.await;
+    if guard.is_cancelled() {
+        return Err("已取消".into());
+    }
+    result
+}
+
 /// A JSON-mode answer. Some OpenAI-compatible providers reject `response_format` or `reasoning_effort`,
 /// so the plain shape is tried again instead of losing the whole chunk to it.
-async fn chat_json(target: &Target, system: &str, user: &str, max_tokens: u32, timeout: u64) -> Result<String, String> {
+async fn chat_json(
+    target: &Target,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+    timeout: u64,
+    guard: &StreamGuard,
+) -> Result<String, String> {
     if !acceptable_endpoint(&target.base) {
         return Err("服务地址只支持 https，或本机/局域网 IP 的 http（例如 http://127.0.0.1:11434/v1）".into());
     }
@@ -1077,22 +1152,32 @@ async fn chat_json(target: &Target, system: &str, user: &str, max_tokens: u32, t
     let mut json_mode = true;
     let mut effort = target.light_reasoning_effort();
     loop {
+        if guard.is_cancelled() {
+            return Err("已取消".into());
+        }
         let body = build_chat_body(model, system, user, max_tokens, 0.0, false, effort, json_mode);
-        let response = client()
-            .post(&url)
-            .timeout(Duration::from_secs(timeout))
-            .bearer_auth(&target.key)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| transport_message(&e))?;
+        let response = await_cancellable(guard, async {
+            client()
+                .post(&url)
+                .timeout(Duration::from_secs(timeout))
+                .bearer_auth(&target.key)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| transport_message(&e))
+        })
+        .await?;
         let status = response.status().as_u16();
-        let text = response.text().await.map_err(|_| "AI 服务返回的内容无法读取".to_string())?;
-        if status == 400 && json_mode && text.contains("response_format") {
+        let text = await_cancellable(guard, async {
+            response.text().await.map_err(|_| "AI 服务返回的内容无法读取".to_string())
+        })
+        .await?;
+        let lower = text.to_ascii_lowercase();
+        if status == 400 && json_mode && lower.contains("response_format") {
             json_mode = false;
             continue;
         }
-        if status == 400 && effort.is_some() && text.contains("reasoning_effort") {
+        if status == 400 && effort.is_some() && lower.contains("reasoning_effort") {
             effort = None;
             continue;
         }
@@ -1116,11 +1201,14 @@ enum LabelFail {
 }
 
 /// Labels one piece: two asks, the second saying exactly how many items are needed.
-async fn label_piece(target: &Target, lines: &[String]) -> Result<Vec<String>, LabelFail> {
+async fn label_piece(target: &Target, lines: &[String], guard: &StreamGuard) -> Result<Vec<String>, LabelFail> {
     let numbered: Vec<String> = lines.iter().enumerate().map(|(i, line)| format!("{}\t{line}", i + 1)).collect();
     let numbered = numbered.join("\n");
     let mut last = "模型给的不是标签数组".to_string();
     for strict in [false, true] {
+        if guard.is_cancelled() {
+            return Err(LabelFail::Fatal("已取消".into()));
+        }
         let lead = if strict {
             format!(
                 "上一次的输出不能用。数组必须正好 {} 项，第 i 项对应第 i 行；不许合并、省略或补行。共 {} 行：",
@@ -1130,7 +1218,7 @@ async fn label_piece(target: &Target, lines: &[String]) -> Result<Vec<String>, L
         } else {
             format!("共 {} 行：", lines.len())
         };
-        let asked = chat_json(target, LABEL_PROMPT, &format!("{lead}\n\n{numbered}"), MAX_LABEL_TOKENS, TIMEOUT_LABEL).await;
+        let asked = chat_json(target, LABEL_PROMPT, &format!("{lead}\n\n{numbered}"), MAX_LABEL_TOKENS, TIMEOUT_LABEL, guard).await;
         let content = match asked {
             Ok(content) => content,
             Err(message) => return Err(LabelFail::Fatal(message)),
@@ -1148,11 +1236,14 @@ async fn label_piece(target: &Target, lines: &[String]) -> Result<Vec<String>, L
 
 /// Labels one chunk with the user's own model. A piece that comes back unusable is split and asked
 /// again, so one stubborn paragraph cannot send a whole long document back to the rules.
-async fn label_direct(target: &Target, lines: &[String]) -> Result<Vec<String>, String> {
+async fn label_direct(target: &Target, lines: &[String], guard: &StreamGuard) -> Result<Vec<String>, String> {
     let mut labels = vec![String::new(); lines.len()];
     let mut pending = vec![(0usize, lines.len())];
     while let Some((from, to)) = pending.pop() {
-        match label_piece(target, &lines[from..to]).await {
+        if guard.is_cancelled() {
+            return Err("已取消".into());
+        }
+        match label_piece(target, &lines[from..to], guard).await {
             Ok(piece) => labels[from..to].clone_from_slice(&piece),
             Err(LabelFail::Fatal(message)) => return Err(message),
             Err(LabelFail::Content(message)) => {
@@ -1169,31 +1260,54 @@ async fn label_direct(target: &Target, lines: &[String]) -> Result<Vec<String>, 
     Ok(labels)
 }
 
+/// Compacts an ultra-long line to head + tail before sending to the classifier model so a single
+/// huge paragraph can never blow up context or hit MAX_CHARS.
+fn clip_label_line(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.len() <= 202 {
+        return line.to_string();
+    }
+    let head: String = chars[..160].iter().collect();
+    let tail: String = chars[chars.len() - 40..].iter().collect();
+    format!("{head}…{tail}")
+}
+
 /// Labels the lines of one chunk. The page validates the result again before using it.
 #[tauri::command]
-pub async fn ai_label(app: AppHandle, lines: Vec<String>) -> Result<Vec<String>, String> {
-    if lines.is_empty() || lines.len() > MAX_LINES || lines.iter().map(|l| l.chars().count()).sum::<usize>() > MAX_CHARS {
+pub async fn ai_label(app: AppHandle, lines: Vec<String>, request_id: Option<String>) -> Result<Vec<String>, String> {
+    if lines.is_empty() || lines.len() > MAX_LINES {
         return Err("这一段太长，无法交给整理服务".into());
     }
+    let lines: Vec<String> = lines.iter().map(|l| clip_label_line(l)).collect();
+    if lines.iter().map(|l| l.chars().count()).sum::<usize>() > MAX_CHARS {
+        return Err("这一段太长，无法交给整理服务".into());
+    }
+    let guard = StreamGuard::register(request_id.as_deref());
     if let Some(target) = direct(&app) {
-        return match label_direct(&target, &lines).await {
+        return match label_direct(&target, &lines, &guard).await {
             Ok(labels) => Ok(labels),
-            Err(_) if target.fallback.is_some() => {
-                label_direct(target.fallback.as_deref().unwrap(), &lines).await
+            Err(_) if !guard.is_cancelled() && target.fallback.is_some() => {
+                label_direct(target.fallback.as_deref().unwrap(), &lines, &guard).await
             }
             Err(err) => Err(err),
         };
     }
     let url = gateway().ok_or("还没有配置 AI 服务")?;
-    let response = client()
-        .post(&url)
-        .timeout(Duration::from_secs(60))
-        .json(&json!({ "lines": lines }))
-        .send()
-        .await
-        .map_err(|e| transport_message(&e))?;
+    let response = await_cancellable(&guard, async {
+        client()
+            .post(&url)
+            .timeout(Duration::from_secs(60))
+            .json(&json!({ "lines": lines }))
+            .send()
+            .await
+            .map_err(|e| transport_message(&e))
+    })
+    .await?;
     let status = response.status().as_u16();
-    let body: Value = response.json().await.map_err(|_| status_message(status))?;
+    let body: Value = await_cancellable(&guard, async {
+        response.json().await.map_err(|_| status_message(status))
+    })
+    .await?;
     if !(200..300).contains(&status) {
         return Err(read_error(&body, status));
     }
@@ -1253,6 +1367,17 @@ mod tests {
         assert!(fit_labels(vec!["h1".into(), "blank".into(), "bullet".into()], &lines).is_none(), "unknown label");
     }
 
+    #[test]
+    fn long_lines_are_clipped_to_head_and_tail_for_labelling() {
+        let short = "短标题";
+        assert_eq!(clip_label_line(short), short);
+        let huge = format!("开头标记{}", "中".repeat(5000)) + "结尾句号。";
+        let clipped = clip_label_line(&huge);
+        assert!(clipped.starts_with("开头标记"));
+        assert!(clipped.ends_with("结尾句号。"));
+        assert_eq!(clipped.chars().count(), 201);
+    }
+
     /// 真去问一次模型，验证直连这条路（JSON 模式、标签解析、长度对齐）。默认不跑，手动：
     /// `MDPAD_AI_KEY=sk-… cargo test a_real_model_labels -- --ignored --nocapture`
     #[test]
@@ -1278,7 +1403,7 @@ mod tests {
         .iter()
         .map(|line| line.to_string())
         .collect();
-        let labels = tauri::async_runtime::block_on(label_direct(&target, &lines)).unwrap();
+        let labels = tauri::async_runtime::block_on(label_direct(&target, &lines, &StreamGuard::register(None))).unwrap();
         println!("{labels:?}");
         assert_eq!(labels.len(), lines.len());
         assert_eq!(labels[1], "blank", "an empty line is always blank");

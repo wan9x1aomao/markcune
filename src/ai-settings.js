@@ -7,13 +7,22 @@ import { ai } from './ai-core.js';
 export const BUILTIN_AI_BASE = 'https://wsmknows.top/markcune-ai/v1';
 export const HUAWEI_GEMINI_MODEL = 'gemini-3.8-flash-c-pg';
 
+const BUILTIN_MODELS = ['balanced', 'fast', 'gemini-3.8-flash-c-pg', 'auto'];
+const MODEL_LABELS = {
+  balanced: 'balanced · 均衡主模型（QuickAPI + Gemini 3.8 兜底）',
+  fast: 'fast · 极速轻量（续写与一键整理）',
+  'gemini-3.8-flash-c-pg': 'gemini-3.8-flash-c-pg · 华为云 Gemini 3.8 长期底座',
+  auto: 'auto · 自动路由',
+};
+
 const PROVIDERS = [
   {
     id: 'builtin-dual',
     name: '默认双通道（QuickAPI 优先 + 华为云 Gemini 3.8 兜底）',
     baseUrl: BUILTIN_AI_BASE,
-    model: 'smart',
+    model: 'balanced',
     fastModel: 'fast',
+    models: BUILTIN_MODELS,
     builtin: true,
   },
   {
@@ -22,23 +31,28 @@ const PROVIDERS = [
     baseUrl: BUILTIN_AI_BASE,
     model: HUAWEI_GEMINI_MODEL,
     fastModel: HUAWEI_GEMINI_MODEL,
+    models: BUILTIN_MODELS,
     builtin: true,
   },
   {
     id: 'quickapi',
     name: 'QuickAPI（临时直连 · 断连自动切 Gemini 3.8）',
     baseUrl: 'https://wsmknows.top/quickapi/v1',
-    model: 'smart',
+    model: 'balanced',
     fastModel: 'fast',
+    models: ['balanced', 'fast'],
   },
-  { id: 'deepseek', name: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat', fastModel: '' },
-  { id: 'qwen', name: '通义千问', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus', fastModel: '' },
-  { id: 'kimi', name: 'Kimi', baseUrl: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-8k', fastModel: '' },
-  { id: 'glm', name: '智谱', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4-flash', fastModel: '' },
-  { id: 'openai', name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini', fastModel: '' },
-  { id: 'ollama', name: '本地 Ollama', baseUrl: 'http://localhost:11434/v1', model: 'qwen2.5:7b', fastModel: '' },
-  { id: 'custom', name: '自定义', baseUrl: '', model: '', fastModel: '' },
+  { id: 'deepseek', name: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat', fastModel: '', models: ['deepseek-chat', 'deepseek-reasoner'] },
+  { id: 'qwen', name: '通义千问', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus', fastModel: '', models: ['qwen-plus', 'qwen-turbo', 'qwen-max'] },
+  { id: 'kimi', name: 'Kimi', baseUrl: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-8k', fastModel: '', models: ['moonshot-v1-8k', 'moonshot-v1-32k'] },
+  { id: 'glm', name: '智谱', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4-flash', fastModel: '', models: ['glm-4-flash', 'glm-4-plus'] },
+  { id: 'openai', name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini', fastModel: '', models: ['gpt-4o-mini', 'gpt-4o'] },
+  { id: 'ollama', name: '本地 Ollama', baseUrl: 'http://localhost:11434/v1', model: 'qwen2.5:7b', fastModel: '', models: ['qwen2.5:7b', 'llama3.1:8b'] },
+  { id: 'custom', name: '自定义', baseUrl: '', model: '', fastModel: '', models: [] },
 ];
+
+const CUSTOM_MODEL = '__custom__';
+const labelForModel = (id) => MODEL_LABELS[id] ?? id;
 
 function findProvider(baseUrl, model) {
   const cleanBase = String(baseUrl ?? '').trim().replace(/\/+$/, '');
@@ -83,8 +97,23 @@ export function openAiSettings() {
 
       <label class="ai-row"><span>服务商</span><select class="ai-provider">${options}</select></label>
       <label class="ai-row"><span>服务地址</span><input class="ai-base" spellcheck="false" placeholder="https://wsmknows.top/markcune-ai/v1"></label>
-      <label class="ai-row"><span>主模型</span><input class="ai-model" spellcheck="false" placeholder="smart / gemini-3.8-flash-c-pg"></label>
-      <label class="ai-row"><span>轻量模型</span><input class="ai-fast-model" spellcheck="false" placeholder="留空沿用主模型，如 fast / balanced（续写与一键整理）"></label>
+      <div class="ai-row ai-model-row">
+        <span>主模型</span>
+        <div class="ai-model-box">
+          <div class="ai-model-bar">
+            <select class="ai-model-select" aria-label="选择主模型"></select>
+            <button class="ai-models-refresh" type="button" title="从服务端拉取最新可选模型列表">刷新</button>
+          </div>
+          <input class="ai-model" spellcheck="false" placeholder="balanced / gemini-3.8-flash-c-pg" hidden>
+        </div>
+      </div>
+      <div class="ai-row ai-model-row">
+        <span>轻量模型</span>
+        <div class="ai-model-box">
+          <select class="ai-fast-model-select" aria-label="选择轻量模型"></select>
+          <input class="ai-fast-model" spellcheck="false" placeholder="留空沿用主模型，如 fast（续写与一键整理）" hidden>
+        </div>
+      </div>
       <label class="ai-row"><span>思考深度</span><select class="ai-reasoning">${reasoningOptions}</select></label>
       <label class="ai-row"><span>API Key</span><input class="ai-key" type="password" spellcheck="false" autocomplete="off"></label>
       <p class="ai-key-state"><span class="ai-key-note"></span><button class="ai-clear" type="button">清除</button></p>
@@ -118,6 +147,9 @@ export function openAiSettings() {
   const enabledToggle = $('.ai-enabled');
   const provider = $('.ai-provider');
   const base = $('.ai-base');
+  const modelSelect = $('.ai-model-select');
+  const fastModelSelect = $('.ai-fast-model-select');
+  const refreshModelsBtn = $('.ai-models-refresh');
   const model = $('.ai-model');
   const fastModel = $('.ai-fast-model');
   const reasoning = $('.ai-reasoning');
@@ -132,10 +164,127 @@ export function openAiSettings() {
   enabledToggle.checked = status.enabled !== false;
   provider.value = known?.id ?? 'custom';
   base.value = status.baseUrl ?? '';
-  model.value = status.model ?? '';
+  // Normalize legacy `smart` saved on built-in gateway to the real `balanced` model.
+  const initialModel = status.model === 'smart' && (status.baseUrl ?? '').trim().replace(/\/+$/, '') === BUILTIN_AI_BASE
+    ? 'balanced'
+    : status.model ?? '';
+  model.value = initialModel;
   fastModel.value = status.fastModel ?? '';
   reasoning.value = REASONING_OPTIONS.some((r) => r.value === status.reasoningEffort) ? status.reasoningEffort : '';
   completion.checked = !!status.completion;
+
+  let fetchedModels = [];
+  let modelFetchSeq = 0;
+
+  function currentModelCandidates() {
+    const chosen = PROVIDERS.find((p) => p.id === provider.value);
+    const seed = fetchedModels.length ? fetchedModels : (chosen?.models ?? []);
+    const merged = [];
+    for (const id of [...seed, ...(chosen?.models ?? [])]) {
+      if (id && !merged.includes(id)) merged.push(id);
+    }
+    return merged;
+  }
+
+  function renderModelSelects() {
+    const candidates = currentModelCandidates();
+    const fill = (selectEl, inputEl, { allowEmpty = false } = {}) => {
+      const current = inputEl.value.trim();
+      selectEl.replaceChildren();
+      if (allowEmpty) {
+        const emptyOpt = document.createElement('option');
+        emptyOpt.value = '';
+        emptyOpt.textContent = '沿用主模型';
+        selectEl.appendChild(emptyOpt);
+      }
+      for (const id of candidates) {
+        const opt = document.createElement('option');
+        opt.value = id;
+        opt.textContent = labelForModel(id);
+        selectEl.appendChild(opt);
+      }
+      const customOpt = document.createElement('option');
+      customOpt.value = CUSTOM_MODEL;
+      customOpt.textContent = '手动输入其他模型…';
+      selectEl.appendChild(customOpt);
+
+      if (!current && allowEmpty) {
+        selectEl.value = '';
+        inputEl.hidden = true;
+      } else if (candidates.includes(current)) {
+        selectEl.value = current;
+        inputEl.hidden = true;
+      } else {
+        selectEl.value = CUSTOM_MODEL;
+        inputEl.hidden = false;
+      }
+    };
+    fill(modelSelect, model, { allowEmpty: false });
+    fill(fastModelSelect, fastModel, { allowEmpty: true });
+  }
+
+  async function refreshModels({ quiet = true } = {}) {
+    const baseUrl = base.value.trim();
+    if (!baseUrl) {
+      fetchedModels = [];
+      renderModelSelects();
+      return;
+    }
+    const seq = ++modelFetchSeq;
+    refreshModelsBtn.disabled = true;
+    refreshModelsBtn.textContent = '拉取中…';
+    try {
+      const list = await ai.models({
+        baseUrl,
+        ...(key.value.trim() ? { apiKey: key.value.trim() } : {}),
+      });
+      if (seq !== modelFetchSeq || !overlay.isConnected) return;
+      if (Array.isArray(list) && list.length) {
+        fetchedModels = list;
+        renderModelSelects();
+        if (!quiet) {
+          result.textContent = `已拉取 ${list.length} 个可选模型`;
+          result.dataset.state = 'ok';
+        }
+      } else if (!quiet) {
+        result.textContent = '服务端未返回模型列表，可手动输入';
+        result.dataset.state = '';
+      }
+    } catch (error) {
+      if (seq !== modelFetchSeq || !overlay.isConnected) return;
+      if (!quiet) {
+        result.textContent = `拉取模型失败：${error}`;
+        result.dataset.state = 'error';
+      }
+    } finally {
+      if (seq === modelFetchSeq) {
+        refreshModelsBtn.disabled = false;
+        refreshModelsBtn.textContent = '刷新';
+      }
+    }
+  }
+
+  modelSelect.addEventListener('change', () => {
+    if (modelSelect.value === CUSTOM_MODEL) {
+      model.hidden = false;
+      model.focus();
+    } else {
+      model.value = modelSelect.value;
+      model.hidden = true;
+    }
+  });
+  fastModelSelect.addEventListener('change', () => {
+    if (fastModelSelect.value === CUSTOM_MODEL) {
+      fastModel.hidden = false;
+      fastModel.focus();
+    } else {
+      fastModel.value = fastModelSelect.value;
+      fastModel.hidden = true;
+    }
+  });
+  refreshModelsBtn.addEventListener('click', () => refreshModels({ quiet: false }));
+  renderModelSelects();
+  void refreshModels({ quiet: true });
   /**
    * Rows for the user's own rewrites. They are read back from the inputs on every change, so a row
    * that is added or removed never reformats the ones next to it.
@@ -222,17 +371,21 @@ export function openAiSettings() {
   provider.addEventListener('change', () => {
     const chosen = PROVIDERS.find((p) => p.id === provider.value);
     if (!chosen) return;
+    fetchedModels = [];
     if (chosen.id === 'custom') {
+      renderModelSelects();
       base.focus();
       return;
     }
     base.value = chosen.baseUrl;
     model.value = chosen.model;
     fastModel.value = chosen.fastModel ?? '';
+    renderModelSelects();
     if (!status.hasKey && !clearing) {
       key.placeholder = chosen.builtin ? '免填即用（可选填入自有 Key）' : '';
       describe(false);
     }
+    void refreshModels({ quiet: true });
   });
 
   const close = () => {

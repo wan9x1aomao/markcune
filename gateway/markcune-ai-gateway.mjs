@@ -15,7 +15,9 @@ import http from 'node:http';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-export const ALLOWED_MODELS = ['auto', 'gemini-3.8-flash-c-pg', 'smart', 'balanced', 'fast'];
+export const PUBLIC_MODELS = ['auto', 'balanced', 'fast', 'gemini-3.8-flash-c-pg'];
+// Keep `smart` in ALLOWED_MODELS as a backwards-compatible alias for `balanced` (v4.1.6/v4.1.7 clients).
+export const ALLOWED_MODELS = ['auto', 'balanced', 'fast', 'gemini-3.8-flash-c-pg', 'smart'];
 export const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash-c-pg';
 
 function utcDayKey(now = Date.now()) {
@@ -222,8 +224,9 @@ export function createMarkcuneAiGateway({
   };
 
   function resolveQuickModel(requested, maxTokens) {
-    if (requested === 'fast' || requested === 'balanced' || requested === 'smart') return requested;
-    return maxTokens <= 200 ? 'fast' : 'smart';
+    if (requested === 'fast' || requested === 'balanced') return requested;
+    if (requested === 'smart') return 'balanced';
+    return maxTokens <= 200 ? 'fast' : 'balanced';
   }
 
   async function callUpstream({ baseUrl, apiKey, payload, signal, stripReasoningOnRetry = true }) {
@@ -242,22 +245,24 @@ export function createMarkcuneAiGateway({
       });
     };
 
-    let resp = await post(payload);
-    if (!resp.ok && resp.status === 400 && stripReasoningOnRetry && 'reasoning_effort' in payload) {
+    let current = { ...payload };
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const resp = await post(current);
+      if (resp.ok) return { ok: true, response: resp };
       const errText = await resp.text().catch(() => '');
-      if (/reasoning_effort/i.test(errText)) {
-        const next = { ...payload };
-        delete next.reasoning_effort;
-        resp = await post(next);
-      } else {
-        return { ok: false, status: resp.status, errText };
+      if (resp.status === 400 && stripReasoningOnRetry) {
+        if ('reasoning_effort' in current && /reasoning_effort/i.test(errText)) {
+          delete current.reasoning_effort;
+          continue;
+        }
+        if ('response_format' in current && /response_format/i.test(errText)) {
+          delete current.response_format;
+          continue;
+        }
       }
-    }
-    if (!resp.ok) {
-      const errText = await resp.text().catch(() => '');
       return { ok: false, status: resp.status, errText };
     }
-    return { ok: true, response: resp };
+    return { ok: false, status: 400, errText: 'bad request' };
   }
 
   async function pipeUpstreamResponse(res, upstreamResp, extraHeaders) {
@@ -321,7 +326,7 @@ export function createMarkcuneAiGateway({
           quickapiCoolingDown: nowFn() < quickCooldownUntil,
           defaultModel: 'auto',
           fallbackModel: geminiModel,
-          models: ALLOWED_MODELS,
+          models: PUBLIC_MODELS,
           day: snap.day,
           globalUsed: snap.globalUsed,
           globalLimit: snap.globalLimit,
@@ -342,7 +347,7 @@ export function createMarkcuneAiGateway({
         const created = Math.floor(nowFn() / 1000);
         return sendJson(res, 200, {
           object: 'list',
-          data: ALLOWED_MODELS.map((id) => ({
+          data: PUBLIC_MODELS.map((id) => ({
             id,
             object: 'model',
             created,

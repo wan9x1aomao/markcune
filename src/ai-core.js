@@ -58,6 +58,11 @@ export const ai = {
   test() {
     return api.aiTest();
   },
+  /** Fetches selectable model IDs from the provider's OpenAI-compatible `/models` endpoint. */
+  async models(options = {}) {
+    const list = await api.aiModels(options);
+    return Array.isArray(list) ? list : [];
+  },
   /**
    * Continues the text at the cursor. Returns '' when there is nothing worth suggesting,
    * which is a normal answer, not a failure.

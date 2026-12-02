@@ -16,6 +16,7 @@
   --accent-text: #2f5bd8;
   --accent-soft: rgba(59, 108, 246, 0.12);
   --success: #22a065;
+  --warning: #d99b18;
   --danger: #d23f31;
   --warning-bg: #fff6df;
   --warning-line: #f1d898;
@@ -71,6 +72,7 @@
   --accent-text: #a9bcff;
   --accent-soft: rgba(143, 168, 255, 0.16);
   --success: #3ec27f;
+  --warning: #f0b429;
   --danger: #ff6b5e;
   --warning-bg: #3a3220;
   --warning-line: #6b5a2a;
@@ -713,6 +715,218 @@ body.focus #topbar {
 }
 body.focus.reveal-topbar #topbar {
   opacity: 1;
+}
+
+/* In-app document tab bar: lives inline in .topbar-left when 2+ tabs are open (zero extra vertical height). */
+
+body.tabs-open #topbar {
+  grid-template-columns: minmax(0, 1fr) auto auto;
+}
+body.tabs-open #doc-name,
+body.tabs-open #save-status,
+body.tabs-many .word-count {
+  display: none !important;
+}
+body.tabs-open .doc-title {
+  flex: none;
+}
+#tabbar {
+  flex: 0 1 auto;
+  min-width: 0;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--hover);
+  box-shadow: inset 0 0 0 1px var(--line);
+  user-select: none;
+  -webkit-user-select: none;
+}
+.tabbar-strip {
+  flex: 0 1 auto;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+.tabbar-strip::-webkit-scrollbar {
+  display: none;
+}
+.doc-tab {
+  position: relative;
+  flex: 0 1 auto;
+  min-width: 68px;
+  max-width: 164px;
+  height: 26px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 5px 0 9px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  cursor: default;
+  transition: background var(--t-micro) var(--ease), color var(--t-micro), box-shadow var(--t-micro);
+}
+.doc-tab + .doc-tab::before {
+  content: '';
+  position: absolute;
+  left: -2px;
+  top: 6px;
+  bottom: 6px;
+  width: 1px;
+  border-radius: 1px;
+  background: var(--line-strong);
+  pointer-events: none;
+  transition: opacity var(--t-micro);
+}
+.doc-tab.active::before,
+.doc-tab:hover::before,
+.doc-tab.active + .doc-tab::before,
+.doc-tab:hover + .doc-tab::before {
+  opacity: 0;
+}
+#tabbar[data-density='compact'] .doc-tab {
+  min-width: 54px;
+  max-width: 128px;
+  padding: 0 7px 0 8px;
+  gap: 4px;
+}
+#tabbar[data-density='dense'] .doc-tab {
+  min-width: 46px;
+  max-width: 96px;
+  padding: 0 7px 0 8px;
+  gap: 4px;
+  font-size: 12px;
+}
+#tabbar[data-density='dense'] .doc-tab.active {
+  min-width: 76px;
+  max-width: 132px;
+  padding: 0 5px 0 8px;
+}
+#tabbar[data-density='compact'] .doc-tab:not(.active):not(:hover):not(:focus-within) .doc-tab-close,
+#tabbar[data-density='dense'] .doc-tab:not(.active):not(:hover):not(:focus-within) .doc-tab-close {
+  display: none;
+}
+#tabbar[data-density='compact'] .doc-tab-dir {
+  max-width: 40px;
+}
+#tabbar[data-density='dense'] .doc-tab:not(.active) .doc-tab-dir {
+  display: none;
+}
+.doc-tab:hover {
+  background: color-mix(in srgb, var(--surface) 55%, transparent);
+  color: var(--text);
+}
+.doc-tab.active {
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 500;
+  box-shadow: var(--shadow-float);
+}
+.doc-tab.dragging {
+  opacity: 0.72;
+}
+.doc-tab-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-faint);
+}
+.doc-tab-dot.saved {
+  background: var(--success);
+}
+.doc-tab-dot.saving {
+  background: var(--accent);
+}
+.doc-tab-dot.draft {
+  background: var(--text-faint);
+}
+.doc-tab-dot.warning {
+  background: var(--warning);
+}
+.doc-tab-dot.danger {
+  background: var(--danger);
+  cursor: pointer;
+}
+.doc-tab-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.doc-tab-dir {
+  flex: 0 1 auto;
+  max-width: 56px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-faint);
+}
+.doc-tab-close {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  color: var(--text-faint);
+  opacity: 0;
+  transition: opacity var(--t-micro), background var(--t-micro), color var(--t-micro);
+}
+.doc-tab:hover .doc-tab-close,
+.doc-tab.active .doc-tab-close,
+.doc-tab:focus-within .doc-tab-close {
+  opacity: 1;
+}
+.doc-tab-close:hover {
+  background: var(--active);
+  color: var(--text);
+}
+.doc-tab-close svg {
+  width: 11px;
+  height: 11px;
+}
+.tabbar-new {
+  position: relative;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+}
+.tabbar-new::before {
+  content: '';
+  position: absolute;
+  left: -1.5px;
+  top: 6px;
+  bottom: 6px;
+  width: 1px;
+  border-radius: 1px;
+  background: var(--line-strong);
+  pointer-events: none;
+  transition: opacity var(--t-micro);
+}
+.tabbar-new:hover::before {
+  opacity: 0;
+}
+.tabbar-new svg {
+  width: 14px;
+  height: 14px;
+}
+@media (max-width: 1180px) {
+  body.tabs-open .word-count {
+    display: none;
+  }
 }
 body.focus #mode-switch,
 body.focus #toggle-outline,
@@ -2343,6 +2557,45 @@ body.ai-pending .ai-pick {
 .ai-row select:focus {
   border-color: var(--accent);
   background: var(--surface);
+}
+.ai-model-row {
+  align-items: start;
+}
+.ai-model-row > span {
+  line-height: 32px;
+}
+.ai-model-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.ai-model-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.ai-model-bar select {
+  flex: 1;
+  min-width: 0;
+}
+.ai-models-refresh {
+  flex: none;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line-strong);
+  background: var(--app-bg);
+  color: var(--text-muted);
+  font-size: 12px;
+  transition: background var(--t-micro), color var(--t-micro);
+}
+.ai-models-refresh:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+.ai-models-refresh:disabled {
+  opacity: 0.6;
 }
 .ai-key-state {
   display: flex;

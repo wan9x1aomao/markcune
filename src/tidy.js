@@ -6,8 +6,36 @@
 export const LABELS = ['h1', 'h2', 'h3', 'ul', 'ol', 'quote', 'p', 'cont', 'blank', 'keep'];
 
 const HAS_MARKDOWN = /^(#{1,6}\s|[-*+]\s|\d+[.)]\s|>\s?|```|~~~|\|.*\||!?\[.*\]\(|<\w)/;
+const STRUCTURAL_MD = /^(```|~~~|\|.*\||!?\[.*\]\(|<\w|[-*_]{3,}\s*$)/;
+const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})/;
 const END_PUNCT = /[。！？!?；;，,：:、.…]$|[)）”"']$/;
 const cjk = (s) => /[　-鿿＀-￯]/.test(s);
+
+/** Marks every non-empty line inside a fenced code block (including the fences) so tidy never alters code. */
+function fencedLineFlags(lines) {
+  const flags = new Array(lines.length).fill(false);
+  let fenceChar = '';
+  let fenceLen = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!fenceChar) {
+      const m = line.match(FENCE_OPEN);
+      if (m) {
+        fenceChar = m[1][0];
+        fenceLen = m[1].length;
+        flags[i] = true;
+      }
+    } else {
+      if (line.trim()) flags[i] = true;
+      const trimmed = line.trim();
+      if (trimmed.length >= fenceLen && [...trimmed].every((ch) => ch === fenceChar)) {
+        fenceChar = '';
+        fenceLen = 0;
+      }
+    }
+  }
+  return flags;
+}
 
 /** Lines of a document, trailing whitespace removed. */
 export function splitLines(text) {
@@ -52,18 +80,29 @@ export function ruleLabels(lines) {
   // Blank lines before the first text do not make that text a "later" title: the first text of the
   // document is the document title, whether or not blank lines come before it. Tidy drops leading
   // blank lines, so without this a second run would see the same line at the top and label it afresh.
+  const fenced = fencedLineFlags(lines);
   let seenText = false;
   return lines.map((l, i) => {
+    if (fenced[i]) {
+      if (l.trim()) seenText = true;
+      return 'keep';
+    }
     const label = ruleLabel(l, seenText ? lines[i - 1] : undefined, lines[i + 1]);
     if (l.trim()) seenText = true;
     return label;
   });
 }
 
+const stripAnyMarker = (t) =>
+  t.replace(/^(#{1,6}\s+|[•·●○▪■□◆◇\-*+]\s*|>\s*|[＞]\s*|(\d+[.、)）](?!\d)|[①-⑩][.、)）])\s*)/, '');
+const stripHeading = (t) => t.replace(/^#{1,6}\s+/, '');
 const strip = {
-  ul: (t) => t.replace(/^[•·●○▪■□◆◇\-*+]\s*/, ''),
-  ol: (t) => t.replace(/^(\d+[.、)）](?!\d)|[①-⑩][.、)）])\s*/, ''),
-  quote: (t) => t.replace(/^[>＞]\s*/, ''),
+  h1: stripHeading,
+  h2: stripHeading,
+  h3: stripHeading,
+  ul: stripAnyMarker,
+  ol: stripAnyMarker,
+  quote: stripAnyMarker,
 };
 
 /** Checks that a label list from a model fits the lines. Returns the list, or null when it cannot be used. */
@@ -83,12 +122,18 @@ const join = (a, b) => (cjk(a.slice(-1)) || cjk(b[0]) ? a + b : `${a} ${b}`);
 
 /** Builds the Markdown. Pure: only adds markers and blank lines, and joins lines marked "cont" to the line before. */
 export function applyLabels(lines, labels) {
+  const fenced = fencedLineFlags(lines);
   const blocks = [];
   let ordered = 0;
   let gap = false; // a blank line came before the next block
   for (let i = 0; i < lines.length; i++) {
-    const label = labels[i];
     const t = lines[i].trim();
+    let label = labels[i];
+    if (!t) {
+      label = 'blank';
+    } else if (fenced[i] || STRUCTURAL_MD.test(t)) {
+      label = 'keep';
+    }
     if (label === 'blank') {
       ordered = 0;
       gap = true;
@@ -102,7 +147,7 @@ export function applyLabels(lines, labels) {
     if (label === 'ol') ordered = prev?.kind === 'ol' ? ordered + 1 : 1;
     else ordered = 0;
     const kind = label === 'cont' ? 'p' : label;
-    const body = kind === 'ul' || kind === 'ol' || kind === 'quote' ? strip[kind](t) : t;
+    const body = strip[kind] ? strip[kind](t) : t;
     blocks.push({ kind, text: kind === 'keep' ? lines[i] : body, n: ordered, gap });
     gap = false;
   }
@@ -145,7 +190,7 @@ export function sameWords(before, after) {
 /** Splits lines into chunks for a model: at most `size` lines and `maxChars` characters, cut at a blank line when it can.
  *  The character budget matters because a long paragraph can be a thousand characters per line: counting lines alone would
  *  hand one request more text than a service accepts. */
-export function chunkLines(lines, size = 120, maxChars = 6000) {
+export function chunkLines(lines, size = 80, maxChars = 4000) {
   const chunks = [];
   let start = 0;
   while (start < lines.length) {
@@ -170,6 +215,40 @@ export function chunkLines(lines, size = 120, maxChars = 6000) {
     start = end;
   }
   return chunks;
+}
+
+/**
+ * Compacts an ultra-long line to its head + tail for AI line-classification only.
+ * The model only emits a label; Markdown is always rebuilt from the full original line.
+ */
+export function previewLineForAi(line, head = 160, tail = 40) {
+  const chars = [...String(line ?? '')];
+  if (chars.length <= head + tail + 2) return String(line ?? '');
+  return `${chars.slice(0, head).join('')}…${chars.slice(-tail).join('')}`;
+}
+
+/** False when every non-blank line in `[from, to)` is already structured Markdown / fenced code. */
+export function chunkNeedsAi(lines, rules, from, to) {
+  for (let i = from; i < to; i++) {
+    if (lines[i].trim() && rules[i] !== 'keep') return true;
+  }
+  return false;
+}
+
+/** Keeps at most one document-level `h1` across independent chunks; later `h1` labels become `h2`. */
+export function normalizeChunkHeadings(lines, labels) {
+  let seenH1 = false;
+  return labels.map((label, i) => {
+    if (label === 'keep' && /^#\s+\S/.test(lines[i].trim())) {
+      seenH1 = true;
+      return label;
+    }
+    if (label === 'h1') {
+      if (seenH1) return 'h2';
+      seenH1 = true;
+    }
+    return label;
+  });
 }
 
 /**

@@ -105,8 +105,10 @@ try {
     view.dispatch(view.state.tr.insertText('保留未保存的编辑', 2));
     readerEvent('open-path', {path:'/demo/another.md', isDir:false, dropped:true});
   })()`);
-  assert.deepEqual(await page.evaluate('readerOpened'), ['/demo/another.md']);
-  assert.equal(await page.evaluate('__mdpadDebug.doc.path'), '/demo/dropped.md');
+  assert.ok(await page.waitFor('window.__mdpadDebug?.doc?.path === "/demo/another.md" && window.__mdpadDebug.tabs.length === 3'));
+  assert.equal(await page.evaluate('document.getElementById("tabbar").hidden'), false);
+  await page.evaluate('document.querySelector(\'#tabbar .doc-tab[data-index="1"]\').click()');
+  assert.ok(await page.waitFor('window.__mdpadDebug?.doc?.path === "/demo/dropped.md"'));
   assert.ok(await page.evaluate('__mdpadDebug.editor.getMarkdown().includes("保留未保存的编辑")'));
 
   await page.goto(url+'?mode=large');

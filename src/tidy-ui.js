@@ -2,29 +2,63 @@
 // The model is chosen in Rust behind api.aiLabel: the user's own key when one is set, the team gateway otherwise.
 // This page only sends lines in chunks and gets labels back; a chunk that fails keeps the rule labels.
 import { api } from './bridge.js';
-import { applyLabels, chunkLines, needsTidy, ruleLabels, sameWords, splitLines, validateLabels } from './tidy.js';
+import {
+  applyLabels,
+  chunkLines,
+  chunkNeedsAi,
+  needsTidy,
+  normalizeChunkHeadings,
+  previewLineForAi,
+  ruleLabels,
+  sameWords,
+  splitLines,
+  validateLabels,
+} from './tidy.js';
 import { formatKeys, toast } from './ui.js';
 
 const MAX_CHECK_CHARS = 200_000; // beyond this the button check is skipped to keep typing smooth
 const RETRY_MS = 1500; // a long document means many requests; a busy provider means slow down, not give up
 const DEFAULT_CONCURRENCY = 2;
+let labelSeq = 0;
+
+function sleepAbortable(ms, signal) {
+  if (signal?.aborted) return Promise.reject(new Error('已取消'));
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error('已取消'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 /** One chunk. Retried once when the provider says it is being asked too often. */
-async function labelChunk(part, { onRateLimit, signal, callLabel = api.aiLabel } = {}) {
+async function labelChunk(part, { onRateLimit, signal, callLabel = api.aiLabel, cancelLabel = api.aiCancel } = {}) {
   for (let attempt = 0; ; attempt++) {
     if (signal?.aborted) throw new Error('已取消');
+    const requestId = `tidy-${++labelSeq}-${Date.now()}`;
+    const onAbort = () => {
+      cancelLabel?.(requestId)?.catch?.(() => {});
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
     try {
-      return await callLabel(part);
+      return await callLabel(part, requestId);
     } catch (error) {
       if (signal?.aborted) throw new Error('已取消');
       if (/频繁|429/.test(String(error))) {
         onRateLimit?.();
         if (attempt < 1) {
-          await new Promise((resolve) => setTimeout(resolve, RETRY_MS));
+          await sleepAbortable(RETRY_MS, signal);
           continue;
         }
       }
       throw error;
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
     }
   }
 }
@@ -41,7 +75,18 @@ export async function labelLines(
   const configured = await checkAvailable().catch(() => false);
   if (!configured) return { labels: rules, ai: false, configured: false, failed: 0, cancelled: false };
   const labels = [...rules];
-  const chunks = chunkLines(lines);
+  const chunks = chunkLines(lines).filter(([from, to]) => chunkNeedsAi(lines, rules, from, to));
+  if (!chunks.length) {
+    return {
+      labels: normalizeChunkHeadings(lines, labels),
+      ai: false,
+      configured: true,
+      failed: 0,
+      cancelled: false,
+      error: '',
+      chunks: 0,
+    };
+  }
   let failed = 0;
   let completed = 0;
   let firstError = '';
@@ -64,8 +109,9 @@ export async function labelLines(
         const index = nextIndex++;
         const [from, to] = chunks[index];
         const part = lines.slice(from, to);
+        const preview = part.map((line) => previewLineForAi(line));
         active++;
-        labelChunk(part, {
+        labelChunk(preview, {
           signal,
           callLabel,
           onRateLimit: () => {
@@ -101,11 +147,19 @@ export async function labelLines(
   if (signal?.aborted) {
     return { labels: rules, ai: false, configured: true, failed, cancelled: true, error: '已取消', chunks: chunks.length };
   }
-  return { labels, ai: failed < chunks.length, configured: true, failed, cancelled: false, error: firstError, chunks: chunks.length };
+  return {
+    labels: normalizeChunkHeadings(lines, labels),
+    ai: failed < chunks.length,
+    configured: true,
+    failed,
+    cancelled: false,
+    error: firstError,
+    chunks: chunks.length,
+  };
 }
 
 /** Tidies the document in `editor`. One replace, so one undo brings the old text back. Returns true when it changed the text. */
-export async function tidyDocument(editor, { onProgress, signal } = {}) {
+export async function tidyDocument(editor, { onProgress, signal, getEditor } = {}) {
   const before = editor.getMarkdown();
   if (!before.trim()) {
     toast('文档是空的');
@@ -115,6 +169,11 @@ export async function tidyDocument(editor, { onProgress, signal } = {}) {
   const { labels, ai, configured, failed, cancelled, error, chunks } = await labelLines(lines, { onProgress, signal });
   if (cancelled || signal?.aborted) {
     toast('已取消整理');
+    return false;
+  }
+  // Never clobber edits typed while waiting for AI, or write into a replaced/switched editor.
+  if ((getEditor && getEditor() !== editor) || editor.getMarkdown() !== before) {
+    toast('整理期间文档已变动，已保留你的最新内容');
     return false;
   }
   const after = applyLabels(lines, labels);
@@ -237,9 +296,15 @@ export function createTidyHint({ button, getEditor, docKey }) {
     button.style.minWidth = `${button.getBoundingClientRect().width}px`;
     fitRing();
     setProgress(0, 1);
+    let shouldRecheck = false;
     try {
-      const changed = await tidyDocument(editor, { onProgress: setProgress, signal: abortController.signal });
+      const changed = await tidyDocument(editor, {
+        onProgress: setProgress,
+        signal: abortController.signal,
+        getEditor,
+      });
       if (changed) {
+        shouldRecheck = true;
         // A full lap and a moment to look at it, before the button goes away.
         button.classList.remove('spinning');
         arc.setAttribute('stroke-dasharray', '100 0.01');
@@ -257,7 +322,7 @@ export function createTidyHint({ button, getEditor, docKey }) {
       button.style.removeProperty('min-width');
       go.innerHTML = LABEL;
       hide();
-      schedule(300);
+      if (shouldRecheck) schedule(300);
     }
   }
 

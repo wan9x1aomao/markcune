@@ -7,7 +7,9 @@ export const appWindow = getCurrentWebviewWindow();
 
 export const api = {
   init: () => invoke('window_init'),
-  readDocument: (path) => invoke('read_document', { path }),
+  activateTab: (tabId) => invoke('activate_tab', { tabId }),
+  closeTab: (tabId, deleteDraft = false) => invoke('close_tab', { tabId, deleteDraft }),
+  readDocument: (path, tabId) => invoke('read_document', tabId ? { path, tabId } : { path }),
   writeDocument: (content, force = false) => invoke('write_document', { content, force }),
   checkDocument: () => invoke('check_document'),
   saveAs: (content) => invoke('save_as', { content }),
@@ -54,8 +56,9 @@ export const api = {
   rememberPosition: (path, position) => invoke('remember_position', { path, position }),
   setSetting: (key, value) => invoke('set_setting', { key, value }),
   aiAvailable: () => invoke('ai_available'),
-  aiLabel: (lines) => invoke('ai_label', { lines }),
+  aiLabel: (lines, requestId) => invoke('ai_label', requestId ? { lines, requestId } : { lines }),
   aiStatus: () => invoke('ai_status'),
+  aiModels: (options = {}) => invoke('ai_models', options),
   /** `apiKey` omitted keeps the stored key; an empty string removes it. */
   aiConfigure: (options) => invoke('ai_configure', options),
   aiComplete: (before, after) => invoke('ai_complete', { before, after }),

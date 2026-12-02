@@ -38,6 +38,18 @@ import { openExportDrawer } from './export-menu.js';
 import { initTheme, primeTheme, toggleTheme } from './theme.js';
 import { siteLinks } from './site-links.js';
 import { installSmoothCaret } from './smooth-caret.js';
+import { createTabBar } from './tabbar.js';
+import {
+  closeTabState,
+  createTab,
+  findTabByPath,
+  insertTab,
+  isReusableEmptyTab,
+  reorderTab,
+  stepTab,
+  tabAtShortcut,
+  tabNeedsAttention,
+} from './tabs-model.js';
 
 // Before anything is painted: the shell answers asynchronously, and a dark-mode user should not see
 // the light theme flash by while window_init is in flight.
@@ -63,6 +75,7 @@ const els = {
   sourcePane: $('source-pane'),
   editorRoot: $('editor'),
   topbar: $('topbar'),
+  tabbar: $('tabbar'),
 };
 
 // 语音输入按钮在启动时创建（要先拿到编辑器和 shell 的配置）。
@@ -101,6 +114,7 @@ const app = {
   deletionGuard: null,
   status: 'idle',
   statusDetail: '',
+  conflictReason: null,
   guard: false,
   saving: Promise.resolve(),
   headings: [],
@@ -111,7 +125,74 @@ const app = {
   allowRemoteImages: false,
   /** Bumps on every edit so a disk reload cannot replace keystrokes that landed during the check. */
   revision: 0,
+  /** In-app document tabs open in this window. */
+  tabs: [],
+  activeTabId: null,
+  closedTabs: [],
 };
+
+const initialTab = createTab();
+app.tabs = [initialTab];
+app.activeTabId = initialTab.id;
+
+let tabBar = null;
+let tabOp = Promise.resolve();
+function enqueueTabOp(fn) {
+  const next = tabOp.then(fn, fn);
+  tabOp = next.catch(() => {});
+  return next;
+}
+
+const activeTab = () => app.tabs.find((tab) => tab.id === app.activeTabId) ?? app.tabs[0];
+
+function syncActiveTabFromApp({ captureContent = false } = {}) {
+  const tab = activeTab();
+  if (!tab) return;
+  tab.path = app.doc.path;
+  tab.draftId = app.doc.draftId;
+  tab.raw = app.doc.raw;
+  tab.saved = app.doc.saved;
+  tab.hasDraftContent = app.hasDraftContent;
+  tab.mode = app.mode;
+  tab.split = app.split;
+  tab.automaticReader = app.automaticReader;
+  tab.allowRemoteImages = app.allowRemoteImages;
+  tab.status = app.status;
+  tab.statusDetail = app.statusDetail;
+  tab.conflictReason = app.conflictReason;
+  tab.pending = app.pending;
+  tab.revision = app.revision;
+  tab.deletionGuard = app.deletionGuard;
+  if (captureContent && app.editor) {
+    const unchanged = !app.pending && app.doc.raw && app.editor.matches(app.doc.snapshot);
+    tab.content = unchanged ? app.doc.raw : app.editor.getMarkdown();
+    tab.position = app.editor.getPosition();
+    tab.snapshot = null;
+  }
+}
+
+function applyTabToApp(tab) {
+  app.activeTabId = tab.id;
+  app.doc = { path: tab.path, draftId: tab.draftId, raw: tab.raw, snapshot: null, saved: tab.saved };
+  app.hasDraftContent = tab.hasDraftContent;
+  app.mode = tab.mode;
+  app.split = tab.split;
+  app.automaticReader = tab.automaticReader;
+  app.allowRemoteImages = tab.allowRemoteImages;
+  app.status = tab.status;
+  app.statusDetail = tab.statusDetail;
+  app.conflictReason = tab.conflictReason;
+  app.pending = tab.pending;
+  app.revision = tab.revision;
+  app.deletionGuard = tab.deletionGuard;
+}
+
+function renderTabBar() {
+  syncActiveTabFromApp();
+  if (!tabBar) return;
+  const chromeChanged = tabBar.render(app.tabs, app.activeTabId, { focus: app.focus });
+  if (chromeChanged && typeof applyPanels === 'function') applyPanels();
+}
 
 // Table widths: markdown has no column-width field, but dragging a column should survive mode
 // switches and reopening the document, so the widths live in the app settings keyed by document.
@@ -167,6 +248,7 @@ function setStatus(status, detail = '') {
   const changed = status !== app.status;
   app.status = status;
   app.statusDetail = detail;
+  if (status !== 'conflict') app.conflictReason = null;
   els.status.querySelector('.text').textContent = STATUS_TEXT[status];
   els.status.className = `status ${status}`;
   els.status.hidden = !STATUS_TEXT[status];
@@ -176,6 +258,7 @@ function setStatus(status, detail = '') {
     void els.status.offsetWidth;
     els.status.classList.add('bump');
   }
+  renderTabBar();
   updateGuard();
 }
 
@@ -185,13 +268,17 @@ function updateTitle() {
   // A pinned document often sits outside the open folder; the full path answers "where is this?".
   els.docName.title = app.doc.path ?? '';
   api.setTitle(isMac ? name : `${name} - MarkCune`);
+  renderTabBar();
 }
 
-/** Closing needs the page's attention while something is unsaved or a draft exists. */
+/** Closing needs the page's attention while something is unsaved, a draft exists, or multiple tabs are open. */
 function updateGuard() {
+  syncActiveTabFromApp();
   // Any open document or draft holds the close long enough to flush the reading position.
   // A clean file used to close immediately, and the last scroll was lost when the webview died first.
   const guard =
+    app.tabs.length > 1 ||
+    app.tabs.some((tab) => !!tab.path || tabNeedsAttention(tab)) ||
     !!app.doc.path ||
     app.pending ||
     app.status === 'error' ||
@@ -264,6 +351,7 @@ function holdDestructiveSave(content, deletion) {
 }
 
 function showConflict(reason) {
+  app.conflictReason = reason;
   setStatus('conflict');
   if (reason === 'missing') {
     showBanner('这个文件已被移动或删除，你的修改还没有保存。', [
@@ -552,8 +640,8 @@ async function mountEditor(content, position) {
 const tidyHint = createTidyHint({
   button: $('tidy-hint'),
   getEditor: () => app.editor,
-  // Dismissing the button is remembered for this document until the app restarts.
-  docKey: () => app.doc.path ?? 'draft',
+  // Dismissing the button is remembered per tab until the app restarts.
+  docKey: () => app.doc.path ?? app.activeTabId ?? 'draft',
 });
 
 let wordCountTimer;
@@ -760,11 +848,12 @@ async function saveAs() {
 async function reloadFromDisk(seenRevision = app.revision) {
   const position = app.editor?.getPosition();
   try {
-    const opened = await api.readDocument(app.doc.path);
+    const opened = await api.readDocument(app.doc.path, app.activeTabId);
     if (seenRevision !== app.revision) return showConflict('changed');
     app.doc.raw = opened.content;
     app.doc.saved = null;
     app.pending = false;
+    activeTab().diskChanged = false;
     await mountEditor(opened.content, position);
     // A keystroke during mount sets pending and must not be reported as already saved.
     if (!app.pending) setStatus('saved');
@@ -801,12 +890,193 @@ async function withProgress(task) {
   }
 }
 
-async function openFile(path, { keepRoot = false, mode } = {}) {
-  if (samePath(path, app.doc.path)) {
-    if (mode && currentMode() !== mode) return setMode(mode, false);
+async function flushOutgoingTab() {
+  tidyHint.cancel();
+  clearTimeout(app.saveTimer);
+  if (app.deletionGuard?.timer) clearTimeout(app.deletionGuard.timer);
+  if (app.editor && app.mode !== 'reader' && app.pending && !app.deletionGuard && app.status !== 'conflict' && app.status !== 'error') {
+    await save();
+  } else {
+    await app.saving;
+  }
+  rememberPosition();
+  syncActiveTabFromApp({ captureContent: true });
+  if (findbar.open) findbar.close();
+}
+
+async function mountTabState(tab) {
+  applyTabToApp(tab);
+  await api.activateTab(tab.id).catch(() => {});
+  hideBanner();
+  updateTitle();
+  if (tab.path && tab.diskChanged && !tab.pending && tab.status !== 'conflict') {
+    try {
+      const opened = await api.readDocument(tab.path, tab.id);
+      tab.raw = opened.content;
+      tab.content = opened.content;
+      tab.saved = null;
+      tab.diskChanged = false;
+      app.doc.raw = opened.content;
+      app.doc.saved = null;
+    } catch {
+      tab.diskChanged = false;
+    }
+  }
+  await mountEditor(tab.content ?? '', tab.position ?? undefined);
+  if (tab.pending || tab.status === 'conflict' || tab.status === 'error' || tab.deletionGuard) {
+    app.doc.snapshot = null;
+  }
+  if (tab.status === 'conflict') {
+    showConflict(tab.conflictReason ?? 'changed');
+  } else if (tab.deletionGuard) {
+    showBanner('检测到大段删除，自动保存已暂停。', [
+      ['立即保存', () => { if (app.deletionGuard) { app.deletionGuard.approved = true; void save(); } }],
+    ]);
+    setStatus(tab.status, tab.statusDetail);
+  } else {
+    setStatus(tab.status, tab.statusDetail);
+  }
+  await sidebar.setActive(tab.path);
+  renderTabBar();
+  updateGuard();
+  app.editor?.focus();
+}
+
+async function switchToTabInternal(id) {
+  if (!id || id === app.activeTabId) return;
+  const target = app.tabs.find((tab) => tab.id === id);
+  if (!target) return;
+  await flushOutgoingTab();
+  await mountTabState(target);
+}
+
+function switchToTab(id) {
+  return enqueueTabOp(() => switchToTabInternal(id));
+}
+
+function newTab() {
+  return enqueueTabOp(async () => {
+    await flushOutgoingTab();
+    const next = createTab();
+    app.tabs = insertTab(app.tabs, app.activeTabId, next);
+    await mountTabState(next);
+  });
+}
+
+async function confirmActiveTabClose({ quitting = false } = {}) {
+  clearTimeout(app.saveTimer);
+  if (app.pending && !app.deletionGuard && app.status !== 'conflict' && app.status !== 'error') {
+    await save();
+  } else {
+    await app.saving;
+  }
+  if (app.deletionGuard && !app.deletionGuard.approved) {
+    const keep = await api.confirm('检测到大段删除', '自动保存尚未继续。要保存这次删除并关闭吗？', '保存并关闭');
+    if (!keep) return { ok: false, deleteDraft: false };
+    app.deletionGuard.approved = true;
+    clearTimeout(app.deletionGuard.timer);
+    await save();
+  }
+  if (app.status === 'error' || app.status === 'conflict') {
+    const message =
+      app.status === 'error'
+        ? `保存失败：${app.statusDetail}。仍要关闭吗？`
+        : '文件已在其他程序中修改，你的更改还没有保存。仍要关闭吗？';
+    if (!(await api.confirm('文档还没有保存', message, '仍要关闭'))) return { ok: false, deleteDraft: false };
+  }
+  let deleteDraft = false;
+  if (!app.doc.path && app.hasDraftContent && !quitting) {
+    const choice = await api.confirmCloseDraft();
+    if (choice === 'cancel') return { ok: false, deleteDraft: false };
+    if (choice === 'save' && !(await saveAs())) return { ok: false, deleteDraft: false };
+    if (choice === 'discard') {
+      await api.draftDelete();
+      deleteDraft = true;
+    }
+  }
+  return { ok: true, deleteDraft };
+}
+
+async function closeTabInternal(targetId = app.activeTabId) {
+  const target = app.tabs.find((tab) => tab.id === targetId);
+  if (!target) return false;
+  if (app.tabs.length <= 1) {
+    appWindow.close();
+    return true;
+  }
+  const isTargetActive = target.id === app.activeTabId;
+  let deleteDraft = false;
+  if (isTargetActive) {
+    const check = await confirmActiveTabClose({ quitting: false });
+    if (!check.ok) return false;
+    deleteDraft = check.deleteDraft;
+    rememberPosition();
+  } else if (tabNeedsAttention(target)) {
+    await switchToTabInternal(target.id);
+    const check = await confirmActiveTabClose({ quitting: false });
+    if (!check.ok) return false;
+    deleteDraft = check.deleteDraft;
+    rememberPosition();
+  }
+  const wasActive = target.id === app.activeTabId;
+  const result = closeTabState(app.tabs, app.activeTabId, target.id, app.closedTabs);
+  app.tabs = result.tabs;
+  app.closedTabs = result.closedStack;
+  await api.closeTab(target.id, deleteDraft).catch(() => {});
+  if (wasActive && result.activeId) {
+    const next = app.tabs.find((tab) => tab.id === result.activeId);
+    if (next) await mountTabState(next);
+  } else {
+    renderTabBar();
+    updateGuard();
+  }
+  return true;
+}
+
+function closeTab(targetId = app.activeTabId) {
+  return enqueueTabOp(() => closeTabInternal(targetId));
+}
+
+function closeOtherTabs(keepId) {
+  return enqueueTabOp(async () => {
+    const victims = app.tabs.filter((tab) => tab.id !== keepId).map((tab) => tab.id);
+    for (const id of victims) {
+      if (!(await closeTabInternal(id))) break;
+    }
+  });
+}
+
+function closeRightTabs(fromId) {
+  return enqueueTabOp(async () => {
+    const index = app.tabs.findIndex((tab) => tab.id === fromId);
+    if (index < 0) return;
+    const victims = app.tabs.slice(index + 1).map((tab) => tab.id);
+    for (const id of victims) {
+      if (!(await closeTabInternal(id))) break;
+    }
+  });
+}
+
+function reopenClosedTab() {
+  return enqueueTabOp(async () => {
+    const last = app.closedTabs.shift();
+    if (!last) return toast('没有最近关闭的标签页');
+    await openFileInternal(last.path, { keepRoot: true, mode: last.mode === 'split' ? undefined : last.mode });
+  });
+}
+
+async function openFileInternal(path, { keepRoot = false, mode } = {}) {
+  const existing = findTabByPath(app.tabs, path);
+  if (existing) {
+    if (existing.id !== app.activeTabId) await switchToTabInternal(existing.id);
+    if (mode && currentMode() !== mode) await setMode(mode === 'split' ? 'source' : mode, mode === 'split');
     return;
   }
   return withProgress(() => openFileNow(path, keepRoot, mode));
+}
+
+function openFile(path, options = {}) {
+  return enqueueTabOp(() => openFileInternal(path, options));
 }
 
 function readFirst(content, bytes = content.length) {
@@ -826,30 +1096,51 @@ function readFirst(content, bytes = content.length) {
 }
 
 async function openFileNow(path, keepRoot, requestedMode) {
-  // Never drop an unsaved draft: open the file next to it instead.
-  if (!app.doc.path && app.hasDraftContent) return api.openInNewWindow(path, requestedMode);
-  await save();
-  rememberPosition();
+  syncActiveTabFromApp({ captureContent: !app.doc.path && !!app.editor });
+  const current = activeTab();
+  const reuse = isReusableEmptyTab(current);
+  let targetTab = current;
+  let previousTabId = current?.id ?? null;
+
+  if (!reuse) {
+    await flushOutgoingTab();
+    targetTab = createTab();
+    app.tabs = insertTab(app.tabs, app.activeTabId, targetTab);
+    app.activeTabId = targetTab.id;
+  }
+
   let opened;
   try {
     performance.mark('mdpad:read-start');
-    opened = await api.readDocument(path);
+    opened = await api.readDocument(path, targetTab.id);
     performance.mark('mdpad:read-done');
   } catch (error) {
+    if (!reuse) {
+      app.tabs = app.tabs.filter((tab) => tab.id !== targetTab.id);
+      if (previousTabId) {
+        app.activeTabId = previousTabId;
+        await api.activateTab(previousTabId).catch(() => {});
+      }
+      renderTabBar();
+    }
     toast(`无法打开“${basename(path)}”：${error}`);
     return;
   }
-  if (app.doc.draftId) await api.draftDelete();
+  if (reuse && app.doc.draftId) await api.draftDelete();
   app.doc = { path: opened.path, draftId: null, raw: opened.content, snapshot: null, saved: null };
   app.allowRemoteImages = false;
   app.hasDraftContent = false;
   app.pending = false;
+  app.conflictReason = null;
+  app.deletionGuard = null;
+  targetTab.content = opened.content;
+  targetTab.position = opened.position;
+  targetTab.diskChanged = false;
   hideBanner();
-  updateTitle();
-  const preferred = requestedMode ?? (app.automaticReader ? 'rich' : app.mode);
+  const preferred = requestedMode ?? (reuse ? (app.automaticReader ? 'rich' : app.mode) : 'rich');
   app.automaticReader = preferred === 'rich' && !requestedMode && readFirst(opened.content, opened.bytes);
   app.mode = app.automaticReader ? 'reader' : preferred;
-  if (app.mode !== 'source' || requestedMode) app.split = false;
+  app.split = false;
   // A pinned file is usually outside the open folder: opening it must not tear that folder down.
   if (!keepRoot && (!app.root || !isInside(opened.path, app.root))) {
     try {
@@ -861,6 +1152,7 @@ async function openFileNow(path, keepRoot, requestedMode) {
   }
   await mountEditor(opened.content, opened.position);
   setStatus('saved');
+  updateTitle();
   await sidebar.setActive(opened.path);
 }
 
@@ -872,9 +1164,8 @@ async function openFolder(path) {
 }
 
 async function openFileDialog(mode) {
-  const [first, ...rest] = await api.pickDocuments();
-  if (first) await openFile(first, { mode });
-  for (const path of rest) api.openInNewWindow(path, mode);
+  const paths = await api.pickDocuments();
+  for (const path of paths) await openFile(path, { mode });
 }
 
 // Downloads a pasted link into the library folder and opens it. A repository comes down as a whole
@@ -937,14 +1228,24 @@ function onRenamed(from, to) {
   from = portablePath(from);
   to = portablePath(to);
   app.documents = null;
-  const openPath = app.doc.path && portablePath(app.doc.path);
-  if (openPath && (samePath(openPath, from) || isInside(openPath, from))) {
-    const previousKey = tableDocKey();
-    app.doc.path = to + openPath.slice(from.length);
-    moveTableWidths(previousKey, tableDocKey());
-    updateTitle();
-    sidebar.setActive(app.doc.path);
+  for (const tab of app.tabs) {
+    const tabPath = tab.path && portablePath(tab.path);
+    if (tabPath && (samePath(tabPath, from) || isInside(tabPath, from))) {
+      const nextPath = to + tabPath.slice(from.length);
+      if (tab.id === app.activeTabId) {
+        const previousKey = tableDocKey();
+        app.doc.path = nextPath;
+        tab.path = nextPath;
+        moveTableWidths(previousKey, tableDocKey());
+        updateTitle();
+        sidebar.setActive(app.doc.path);
+      } else {
+        moveTableWidths(tab.path, nextPath);
+        tab.path = nextPath;
+      }
+    }
   }
+  renderTabBar();
   // The shell moved the stored path; the panel only needs to redraw.
   if (app.pinned.some((item) => samePath(item.path, from) || isInside(item.path, from))) refreshPinned();
 }
@@ -1148,6 +1449,7 @@ function setFocus(on) {
   glide(() => {
     document.body.classList.toggle('focus', on);
     document.body.classList.remove('reveal-topbar');
+    renderTabBar();
     panelLayout.apply();
   });
   app.editor?.focus();
@@ -1459,6 +1761,7 @@ async function exportPdf() {
 // Commands
 
 const actions = {
+  'new-tab': () => newTab(),
   'new-window': () => api.newWindow(),
   'new-document': () => newDocument(),
   'open-file': openFileDialog,
@@ -1474,6 +1777,9 @@ const actions = {
   'pin-file': pinCurrent,
   'unpin-file': () => app.doc.path && unpinPath(app.doc.path),
   reveal: () => (app.doc.path || app.root) && api.reveal(app.doc.path ?? app.root),
+  'reopen-tab': () => reopenClosedTab(),
+  'next-tab': () => app.tabs.length >= 2 && switchToTab(stepTab(app.tabs, app.activeTabId, 1)),
+  'prev-tab': () => app.tabs.length >= 2 && switchToTab(stepTab(app.tabs, app.activeTabId, -1)),
   'export-html': exportHtml,
   'export-word': exportWord,
   'export-pdf': exportPdf,
@@ -1536,8 +1842,15 @@ const actions = {
   'zoom-out': () => api.nativeAction('zoom-out'),
   'zoom-reset': () => api.nativeAction('zoom-reset'),
   fullscreen: () => api.nativeAction('fullscreen'),
-  close: () => appWindow.close(),
+  close: () => closeTab(),
+  'close-window': () => appWindow.close(),
 };
+for (let digit = 1; digit <= 9; digit++) {
+  actions[`tab-${digit}`] = () => {
+    const target = tabAtShortcut(app.tabs, digit);
+    if (target) switchToTab(target.id);
+  };
+}
 for (const id of ['bold', 'italic', 'strikethrough', 'inline-code', 'undo', 'redo']) {
   actions[id] = () => app.editor?.command(id);
 }
@@ -1581,6 +1894,7 @@ function showMore(anchor) {
   const fileItems = isMac
     ? []
     : [
+        item('new-tab'),
         item('new-window'),
         item('open-file'),
         item('open-source-file'),
@@ -1592,6 +1906,7 @@ function showMore(anchor) {
         item('save-as'),
         item('restore-history'),
         item('rename'),
+        item('close'),
         'separator',
       ];
   const historyItems = isMac && (app.doc.path || app.doc.draftId) ? [item('restore-history'), 'separator'] : [];
@@ -1651,6 +1966,25 @@ const sidebar = createSidebar(els.sidebarBody, {
   onRevealPinned: (path) => api.reveal(path),
 });
 const outline = createOutline(els.outline, { onSelect: (heading) => app.editor?.scrollToHeading(heading) });
+tabBar = createTabBar(els.tabbar, {
+  onSelect: (id) => switchToTab(id),
+  onClose: (id) => closeTab(id),
+  onCloseOthers: (id) => closeOtherTabs(id),
+  onCloseRight: (id) => closeRightTabs(id),
+  onNewTab: () => newTab(),
+  onReopenTab: () => reopenClosedTab(),
+  onOpenInNewWindow: (path) => api.openInNewWindow(path),
+  onReveal: (path) => api.reveal(path),
+  onReorder: (from, to) => {
+    app.tabs = reorderTab(app.tabs, from, to);
+    renderTabBar();
+  },
+  onRetrySave: () => {
+    if (app.status === 'error') saveNow();
+  },
+  revealLabel: isMac ? '在访达中显示' : '在资源管理器中显示',
+  hasClosedTabs: () => app.closedTabs.length > 0,
+});
 const panelLayout = createPanelLayout({
   getSettings: () => app.settings,
   isVisible: name => (name === 'sidebar' ? sidebarVisible() : !!app.settings[name]),
@@ -1759,16 +2093,26 @@ document.addEventListener('drop', (event) => {
 document.addEventListener('dragover', (event) => event.preventDefault());
 
 api.on('menu', run);
-api.on('open-path', ({ path, isDir, dropped }) => {
+api.on('open-path', ({ path, isDir, tabId }) => {
   showDrop(null);
-  if (dropped && (app.hasDraftContent || app.pending || ['saving', 'error', 'conflict'].includes(app.status))) {
-    return api.openInNewWindow(path);
-  }
+  if (tabId && app.tabs.some((tab) => tab.id === tabId)) return switchToTab(tabId);
   return isDir ? openFolder(path) : openFile(path);
 });
-api.on('fs-changed', async ({ docChanged, dirs }) => {
+api.on('open-paths', ({ paths }) => {
+  showDrop(null);
+  if (!Array.isArray(paths)) return;
+  for (const path of paths) void openFile(path);
+});
+api.on('fs-changed', async ({ docChanged, dirs, changedPaths }) => {
   app.documents = null;
   await sidebar.refreshDirs(dirs);
+  if (Array.isArray(changedPaths) && changedPaths.length) {
+    for (const tab of app.tabs) {
+      if (tab.id !== app.activeTabId && tab.path && changedPaths.some((p) => samePath(p, tab.path))) {
+        tab.diskChanged = true;
+      }
+    }
+  }
   if (!docChanged || !app.doc.path || app.status === 'conflict') return;
   const seenRevision = app.revision;
   await app.saving;
@@ -1779,31 +2123,21 @@ api.on('fs-changed', async ({ docChanged, dirs }) => {
   await reloadFromDisk(seenRevision);
   toast('文件已在其他程序中修改，已载入最新内容');
 });
-api.on('close-requested', async ({ quitting }) => {
-  await save();
-  if (app.deletionGuard && !app.deletionGuard.approved) {
-    const keep = await api.confirm('检测到大段删除', '自动保存尚未继续。要保存这次删除并关闭窗口吗？', '保存并关闭');
-    if (!keep) return api.cancelQuit();
-    app.deletionGuard.approved = true;
-    clearTimeout(app.deletionGuard.timer);
-    await save();
-  }
-  if (app.status === 'error' || app.status === 'conflict') {
-    const message =
-      app.status === 'error'
-        ? `保存失败：${app.statusDetail}。仍要关闭吗？`
-        : '文件已在其他程序中修改，你的更改还没有保存。仍要关闭吗？';
-    if (!(await api.confirm('文档还没有保存', message, '仍要关闭'))) return api.cancelQuit();
-  }
-  if (!app.doc.path && app.hasDraftContent && !quitting) {
-    const choice = await api.confirmCloseDraft();
-    if (choice === 'cancel') return api.cancelQuit();
-    if (choice === 'save' && !(await saveAs())) return api.cancelQuit();
-    if (choice === 'discard') await api.draftDelete();
-  }
-  rememberPosition();
-  api.closeWindow();
-});
+api.on('close-requested', ({ quitting }) =>
+  enqueueTabOp(async () => {
+    const activeCheck = await confirmActiveTabClose({ quitting });
+    if (!activeCheck.ok) return api.cancelQuit();
+    rememberPosition();
+    const others = app.tabs.filter((tab) => tab.id !== app.activeTabId && tabNeedsAttention(tab));
+    for (const tab of others) {
+      await switchToTabInternal(tab.id);
+      const check = await confirmActiveTabClose({ quitting });
+      if (!check.ok) return api.cancelQuit();
+      rememberPosition();
+    }
+    api.closeWindow();
+  }),
+);
 appWindow.onFocusChanged(({ payload: focused }) => {
   if (!focused) {
     save();
@@ -1840,7 +2174,29 @@ function setupWindowControls() {
 
 const init = await api.init();
 document.documentElement.classList.add(init.platform);
-if (!isMac) installShortcuts({ run, isRichEditor: () => app.editor?.kind === 'rich' });
+if (!isMac) {
+  installShortcuts({ run, isRichEditor: () => app.editor?.kind === 'rich', hasMultipleTabs: () => app.tabs.length >= 2 });
+} else {
+  // macOS: native menu handles Cmd+T/W/Shift+W; handle Cmd+1..9 and Ctrl+Tab directly in page.
+  document.addEventListener(
+    'keydown',
+    (event) => {
+      if (event.isComposing || app.tabs.length < 2) return;
+      if (event.ctrlKey && !event.metaKey && !event.altKey && event.code === 'Tab') {
+        event.preventDefault();
+        event.stopPropagation();
+        run(event.shiftKey ? 'prev-tab' : 'next-tab');
+        return;
+      }
+      if (event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey && /^Digit[1-9]$/.test(event.code)) {
+        event.preventDefault();
+        event.stopPropagation();
+        run(`tab-${event.code.slice(5)}`);
+      }
+    },
+    true,
+  );
+}
 if (init.platform === 'windows') setupWindowControls();
 app.settings = { ...app.settings, ...init.settings };
 tableWidths = { ...(init.settings?.tableWidths ?? {}) };
@@ -1867,6 +2223,7 @@ sidebar.setRecent(init.recentFiles, init.recentFolders);
 app.pinned = init.pinnedFiles ?? [];
 sidebar.setPinned(app.pinned);
 
+await api.activateTab(app.activeTabId).catch(() => {});
 const startup = init.startup;
 if (startup.kind === 'file') await openFile(startup.path, { mode: startup.mode });
 else if (startup.kind === 'folder') await setRoot(startup.path);
@@ -1877,8 +2234,12 @@ if (startup.kind === 'draft') {
   setStatus('draft');
   toast('已恢复上次未保存的草稿');
 }
+if (Array.isArray(init.queuedPaths)) {
+  for (const path of init.queuedPaths) await openFile(path);
+}
 if (!app.editor) await mountEditor('');
 updateTitle();
+renderTabBar();
 updateGuard();
 app.editor.focus();
 // Look for updates once, a little after startup, so opening the app stays fast.

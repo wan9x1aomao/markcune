@@ -28,6 +28,10 @@
         <header id="topbar" data-tauri-drag-region>
           <div class="topbar-left" data-tauri-drag-region>
             <button id="toggle-sidebar" class="icon-button" aria-controls="sidebar" title="显示文件列表"></button>
+            <nav id="tabbar" role="tablist" aria-label="已打开的文档" hidden>
+              <div class="tabbar-strip" role="presentation"></div>
+              <button id="tabbar-new" class="icon-button tabbar-new" type="button" title="新建标签页"></button>
+            </nav>
             <div class="doc-title" data-tauri-drag-region>
               <span id="doc-name" data-tauri-drag-region></span>
               <span id="word-count" class="word-count" data-tauri-drag-region>全文 0 字</span>

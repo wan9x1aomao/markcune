@@ -43,18 +43,39 @@ pub fn start_debouncer(app: AppHandle) -> Sender<(String, Vec<PathBuf>)> {
     tx
 }
 
-/// Tells the page whether its document changed and which listed folders need refreshing.
+/// Tells the page whether its active or background tabs changed and which listed folders need refreshing.
 fn deliver(app: &AppHandle, label: &str, paths: BTreeSet<PathBuf>) {
-    let Some((doc, root, root_canonical)) =
-        with_win(app, label, |w| (w.doc_canonical.clone(), w.root.clone(), w.root_canonical.clone()))
-    else {
+    let Some((active_doc, tab_docs, root, root_canonical)) = with_win(app, label, |w| {
+        let mut tab_docs: Vec<(PathBuf, PathBuf)> = w
+            .tabs
+            .values()
+            .filter_map(|meta| {
+                let display = meta.doc.clone()?;
+                let canon = meta.doc_canonical.clone().unwrap_or_else(|| display.clone());
+                Some((display, canon))
+            })
+            .collect();
+        if let Some(display) = w.doc.clone() {
+            let canon = w.doc_canonical.clone().unwrap_or_else(|| display.clone());
+            if !tab_docs.iter().any(|(_, c)| c == &canon) {
+                tab_docs.push((display, canon));
+            }
+        }
+        (w.doc_canonical.clone(), tab_docs, w.root.clone(), w.root_canonical.clone())
+    }) else {
         return;
     };
-    let doc_changed = doc.is_some_and(|doc| paths.iter().any(|p| canonical(p) == doc));
+    let canonical_changed: Vec<PathBuf> = paths.iter().map(|p| canonical(p)).collect();
+    let doc_changed = active_doc.is_some_and(|doc| canonical_changed.iter().any(|c| c == &doc));
+    let mut changed_paths = BTreeSet::new();
+    for (display, canon) in &tab_docs {
+        if canonical_changed.iter().any(|c| c == canon) {
+            changed_paths.insert(crate::files::portable_path(display));
+        }
+    }
     let mut dirs = BTreeSet::new();
     if let (Some(root), Some(root_canonical)) = (root, root_canonical) {
-        for path in &paths {
-            let changed = canonical(path);
+        for changed in &canonical_changed {
             if let Some(parent) = changed.parent() {
                 if let Ok(rest) = parent.strip_prefix(&root_canonical) {
                     dirs.insert(crate::files::portable_path(&root.join(rest)));
@@ -62,7 +83,11 @@ fn deliver(app: &AppHandle, label: &str, paths: BTreeSet<PathBuf>) {
             }
         }
     }
-    let _ = app.emit_to(label, "fs-changed", json!({ "docChanged": doc_changed, "dirs": dirs }));
+    let _ = app.emit_to(
+        label,
+        "fs-changed",
+        json!({ "docChanged": doc_changed, "changedPaths": changed_paths, "dirs": dirs }),
+    );
 }
 
 /// Canonical form of a path that may no longer exist (e.g. a deleted file).
@@ -93,11 +118,12 @@ pub fn update(app: &AppHandle, label: &str) {
         if let Some(root) = &w.root {
             let _ = watcher.watch(root, RecursiveMode::Recursive);
         }
-        let doc_parent = w.doc_canonical.as_ref().or(w.doc.as_ref()).and_then(|d| d.parent());
-        if let Some(dir) = doc_parent {
-            let root_ref = w.root_canonical.as_ref().or(w.root.as_ref());
-            let inside_root = root_ref.is_some_and(|root| dir.starts_with(root));
-            if !inside_root {
+        let root_ref = w.root_canonical.as_ref().or(w.root.as_ref()).cloned();
+        let mut watched_dirs = BTreeSet::new();
+        for doc in w.open_doc_paths() {
+            let Some(dir) = doc.parent() else { continue };
+            let inside_root = root_ref.as_ref().is_some_and(|root| dir.starts_with(root));
+            if !inside_root && watched_dirs.insert(dir.to_path_buf()) {
                 let _ = watcher.watch(dir, RecursiveMode::NonRecursive);
             }
         }

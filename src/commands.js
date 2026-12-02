@@ -9,6 +9,7 @@ const isMac = navigator.userAgent.includes('Mac');
 
 export const COMMANDS = [
   // ---- 文件
+  { id: 'new-tab', group: '文件', title: '新建标签页', keys: 'Mod+T', keywords: '新标签 new tab 标签页 多标签' },
   { id: 'new-window', group: '文件', title: '新建窗口', keys: 'Mod+N', keywords: '新窗口 new window 开窗' },
   { id: 'new-document', group: '文件', title: '在文件夹中新建文档', keywords: '新建文档 new document file 新建文件' },
   { id: 'open-file', group: '文件', title: '打开文件…', keys: 'Mod+O', keywords: '打开文件 open file md' },
@@ -23,7 +24,11 @@ export const COMMANDS = [
   { id: 'pin-file', group: '文件', title: '置顶此文件', keywords: '置顶 pin bookmark 收藏 常用 固定' },
   { id: 'unpin-file', group: '文件', title: '取消置顶', keywords: '取消置顶 unpin 移出 取消收藏' },
   { id: 'reveal', group: '文件', title: isMac ? '在访达中显示' : '在资源管理器中显示', keywords: '访达 finder 资源管理器 reveal 显示位置' },
-  { id: 'close', group: '文件', title: '关闭窗口', keys: 'Mod+W', keywords: '关闭窗口 close window 关掉' },
+  { id: 'reopen-tab', group: '文件', title: '重新打开关闭的标签页', keywords: '恢复 标签页 reopen tab 刚关闭' },
+  { id: 'next-tab', group: '文件', title: '下一个标签页', keys: 'Ctrl+Tab', keywords: '下一个 切换 标签页 next tab' },
+  { id: 'prev-tab', group: '文件', title: '上一个标签页', keys: 'Ctrl+Shift+Tab', keywords: '上一个 切换 标签页 prev tab' },
+  { id: 'close', group: '文件', title: '关闭标签页', keys: 'Mod+W', keywords: '关闭标签页 关闭窗口 close tab window 关掉' },
+  { id: 'close-window', group: '文件', title: '关闭窗口', keys: 'Mod+Shift+W', keywords: '关闭窗口 close window 关掉全部' },
 
   // ---- 编辑
   { id: 'find', group: '编辑', title: '查找…', keys: 'Mod+F', keywords: '查找 find 搜索 search' },

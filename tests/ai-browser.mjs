@@ -2428,7 +2428,7 @@ try {
   })()`);
   check('流式与模型', 'J3 QuickAPI 预设自动填好地址/主模型/轻量模型，且保存 fastModel 与 reasoningEffort',
     quickConfig.preview.base === 'https://wsmknows.top/quickapi/v1'
-    && quickConfig.preview.model === 'smart'
+    && quickConfig.preview.model === 'balanced'
     && quickConfig.preview.fastModel === 'fast'
     && quickConfig.saved?.fastModel === 'fast'
     && quickConfig.saved?.reasoningEffort === 'low',
@@ -2472,9 +2472,14 @@ try {
   await fresh();
   const builtinCheck = await run(`(async () => {
     const { openAiSettings, BUILTIN_AI_BASE, HUAWEI_GEMINI_MODEL } = await import('/ai-settings.js');
-    await window.__t.status({ mode: 'builtin', builtin: true, enabled: true, hasKey: false, baseUrl: BUILTIN_AI_BASE, model: 'smart', fastModel: 'fast' });
+    await window.__t.status({ mode: 'builtin', builtin: true, enabled: true, hasKey: false, baseUrl: BUILTIN_AI_BASE, model: 'balanced', fastModel: 'fast' });
     openAiSettings();
     const initialProvider = document.querySelector('.ai-provider').value;
+    const modelOptions = [...document.querySelectorAll('.ai-model-select option')].map((o) => o.value);
+    const modelSelect = document.querySelector('.ai-model-select');
+    modelSelect.value = 'gemini-3.8-flash-c-pg';
+    modelSelect.dispatchEvent(new Event('change'));
+    const pickedModel = document.querySelector('.ai-model').value;
     const provider = document.querySelector('.ai-provider');
     provider.value = 'huawei-gemini';
     provider.dispatchEvent(new Event('change'));
@@ -2496,10 +2501,13 @@ try {
     await new Promise((r) => setTimeout(r, 80));
     const availableWhenDisabled = (await window.__t.ai()).available();
     document.querySelector('.overlay.ai-overlay')?.remove();
-    return { initialProvider, gemPreview, expectedModel: HUAWEI_GEMINI_MODEL, availableWhenBuiltin, availableWhenDisabled };
+    return { initialProvider, modelOptions, pickedModel, gemPreview, expectedModel: HUAWEI_GEMINI_MODEL, availableWhenBuiltin, availableWhenDisabled };
   })()`);
-  check('流式与模型', 'J5 默认免密双通道与华为云 Gemini 3.8 预设无需 Key 即可用，关闭总开关后停用',
+  check('流式与模型', 'J5 默认免密双通道与华为云模型下拉可选、无需 Key 即可用，关闭总开关后停用',
     builtinCheck.initialProvider === 'builtin-dual'
+    && builtinCheck.modelOptions.includes('balanced')
+    && builtinCheck.modelOptions.includes('gemini-3.8-flash-c-pg')
+    && builtinCheck.pickedModel === 'gemini-3.8-flash-c-pg'
     && builtinCheck.gemPreview.model === builtinCheck.expectedModel
     && builtinCheck.gemPreview.fastModel === builtinCheck.expectedModel
     && builtinCheck.availableWhenBuiltin === true

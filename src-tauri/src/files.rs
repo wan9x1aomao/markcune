@@ -280,19 +280,43 @@ pub struct Opened {
     rewritten: bool,
 }
 
-fn remember_document(app: &AppHandle, label: &str, path: &Path, content: &str) {
+fn remember_document(app: &AppHandle, label: &str, path: &Path, content: &str, file_id: Option<(u64, u64)>) {
     let display = portable_path(path);
     with_win(app, label, |w| {
         w.doc = Some(display.clone());
         w.doc_canonical = std::fs::canonicalize(path).ok();
         w.version = Some(Version::of(content.as_bytes()));
+        if let Some(id) = file_id {
+            w.file_id = Some(id);
+        }
+        w.save_active_into_tabs();
     });
     app_state(app).store.lock().unwrap().add_recent_file(&display);
     watch::update(app, label);
 }
 
 #[tauri::command]
-pub fn read_document(window: WebviewWindow, path: PathBuf) -> Result<Opened, String> {
+pub fn activate_tab(window: WebviewWindow, tab_id: String) {
+    let app = window.app_handle();
+    let label = window.label();
+    with_win(app, label, |w| w.activate_tab(&tab_id));
+}
+
+#[tauri::command]
+pub fn close_tab(window: WebviewWindow, tab_id: String, delete_draft: bool) {
+    let app = window.app_handle();
+    let label = window.label();
+    let removed = with_win(app, label, |w| w.remove_tab(&tab_id)).flatten();
+    if delete_draft {
+        if let Some(id) = removed.and_then(|meta| meta.draft_id) {
+            let _ = std::fs::remove_file(draft_file(app, &id));
+        }
+    }
+    watch::update(app, label);
+}
+
+#[tauri::command]
+pub fn read_document(window: WebviewWindow, path: PathBuf, tab_id: Option<String>) -> Result<Opened, String> {
     let path = absolute(&path);
     let linked = path.symlink_metadata().map(|meta| meta.file_type().is_symlink()).unwrap_or(false);
     // Canonicalize before the extension check so `notes.md -> ~/.ssh/id_rsa` is not a document.
@@ -314,8 +338,10 @@ pub fn read_document(window: WebviewWindow, path: PathBuf) -> Result<Opened, Str
     let content = String::from_utf8(bytes).map_err(|_| "文件不是 UTF-8 编码的文本".to_string())?;
     let id = file_identity(&real);
     let display = portable_path(&real);
-    remember_document(app, window.label(), &real, &content);
-    with_win(app, window.label(), |w| w.file_id = id);
+    if let Some(tab_id) = tab_id.as_deref() {
+        with_win(app, window.label(), |w| w.activate_tab(tab_id));
+    }
+    remember_document(app, window.label(), &real, &content, id);
     let position = app_state(app).store.lock().unwrap().position(&display);
     Ok(Opened { path: display, bytes: content.len(), content, position, rewritten: false })
 }
@@ -413,6 +439,7 @@ pub fn write_document(window: WebviewWindow, content: String, force: bool) -> Re
         w.version = Some(Version::of(content.as_bytes()));
         w.doc_canonical = std::fs::canonicalize(&path).ok();
         w.file_id = id;
+        w.save_active_into_tabs();
     });
     Ok(WriteResult::Saved)
 }
@@ -474,13 +501,17 @@ pub async fn save_as(window: WebviewWindow, content: String) -> Result<Option<Op
     atomic_write(&target, content.as_bytes())?;
     if let Some(id) = draft_id {
         let _ = std::fs::remove_file(draft_file(&app, &id));
-        with_win(&app, &label, |w| w.draft_id = None);
+        with_win(&app, &label, |w| {
+            w.draft_id = None;
+            w.save_active_into_tabs();
+        });
     }
     // The dialog is the user's choice of this directory, including one outside the current root
     // and the first save of an untitled draft. The window may then point its sidebar there.
     // file_id must become this file's, or the next save still thinks it is editing the old one.
+    let saved_id = file_identity(&target);
     with_win(&app, &label, |state| adopt_saved_document(state, &target));
-    remember_document(&app, &label, &target, &content);
+    remember_document(&app, &label, &target, &content, saved_id);
     Ok(Some(Opened { path: portable_path(&target), bytes: content.len(), content, position: None, rewritten }))
 }
 
@@ -958,16 +989,25 @@ pub fn rename_path(window: WebviewWindow, path: PathBuf, name: String) -> Result
 
     let app = window.app_handle();
     let label = window.label();
-    with_win(app, label, |w| {
-        let opened = w.doc_canonical.as_ref().or(w.doc.as_ref());
-        if let Some(doc) = opened.and_then(|doc| renamed_path(doc, &path, &target)) {
-            w.doc_canonical = std::fs::canonicalize(&doc).ok();
-            w.doc = Some(portable_path(&doc));
-        }
-    });
+    with_win(app, label, |w| rename_window_docs(w, &path, &target));
     app_state(app).store.lock().unwrap().rename_path(&path, &target);
     watch::update(app, label);
     Ok(portable_path(&target))
+}
+
+fn rename_window_docs(w: &mut WinState, from: &Path, to: &Path) {
+    let update = |doc: &mut Option<PathBuf>, doc_canonical: &mut Option<PathBuf>| {
+        let opened = doc_canonical.as_ref().or(doc.as_ref());
+        if let Some(next) = opened.and_then(|d| renamed_path(d, from, to)) {
+            *doc_canonical = std::fs::canonicalize(&next).ok();
+            *doc = Some(portable_path(&next));
+        }
+    };
+    update(&mut w.doc, &mut w.doc_canonical);
+    for meta in w.tabs.values_mut() {
+        update(&mut meta.doc, &mut meta.doc_canonical);
+    }
+    w.save_active_into_tabs();
 }
 
 /// True when `target` differs from `path` only in letter case and points to the same file
@@ -998,7 +1038,8 @@ static DRAFT_COUNTER: AtomicU32 = AtomicU32::new(0);
 pub fn draft_write(window: WebviewWindow, content: String) -> Result<String, String> {
     let app = window.app_handle();
     let id = with_win(app, window.label(), |w| {
-        w.draft_id
+        let id = w
+            .draft_id
             .get_or_insert_with(|| {
                 let millis = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -1006,7 +1047,9 @@ pub fn draft_write(window: WebviewWindow, content: String) -> Result<String, Str
                     .unwrap_or_default();
                 format!("{millis}-{}", DRAFT_COUNTER.fetch_add(1, Ordering::Relaxed))
             })
-            .clone()
+            .clone();
+        w.save_active_into_tabs();
+        id
     })
     .ok_or("窗口已关闭")?;
     std::fs::create_dir_all(&app_state(app).drafts_dir).map_err(|e| describe(&e))?;
@@ -1017,7 +1060,13 @@ pub fn draft_write(window: WebviewWindow, content: String) -> Result<String, Str
 #[tauri::command]
 pub fn draft_delete(window: WebviewWindow) {
     let app = window.app_handle();
-    if let Some(id) = with_win(app, window.label(), |w| w.draft_id.take()).flatten() {
+    if let Some(id) = with_win(app, window.label(), |w| {
+        let id = w.draft_id.take();
+        w.save_active_into_tabs();
+        id
+    })
+    .flatten()
+    {
         let _ = std::fs::remove_file(draft_file(app, &id));
     }
 }
@@ -1562,5 +1611,48 @@ mod tests {
         assert_eq!(png_target(PathBuf::from("/x/a.jpg")), PathBuf::from("/x/a.jpg.png"));
         let parts = part_paths(Path::new("/x/笔记.png"), 3);
         assert_eq!(parts, ["/x/笔记-1.png", "/x/笔记-2.png", "/x/笔记-3.png"].map(PathBuf::from));
+    }
+
+    #[test]
+    fn win_state_tabs_preserve_metadata_deduplicate_and_rename() {
+        let mut w = WinState::default();
+        assert!(w.is_empty());
+
+        w.activate_tab("tab-1");
+        w.doc = Some(PathBuf::from("/work/docs/a.md"));
+        w.doc_canonical = Some(PathBuf::from("/work/docs/a.md"));
+        w.version = Some(Version::of(b"alpha"));
+        w.file_id = Some((1, 10));
+        w.save_active_into_tabs();
+        assert!(!w.is_empty());
+
+        w.activate_tab("tab-2");
+        assert!(w.doc.is_none());
+        w.doc = Some(PathBuf::from("/work/docs/b.md"));
+        w.doc_canonical = Some(PathBuf::from("/work/docs/b.md"));
+        w.version = Some(Version::of(b"beta"));
+        w.file_id = Some((1, 20));
+        w.draft_id = Some("draft-2".into());
+        w.save_active_into_tabs();
+
+        assert_eq!(w.find_tab_by_path(None, Path::new("/work/docs/a.md")).as_deref(), Some("tab-1"));
+        assert_eq!(w.find_tab_by_path(None, Path::new("/work/docs/b.md")).as_deref(), Some("tab-2"));
+
+        // Renaming the parent folder updates every tab inside it.
+        rename_window_docs(&mut w, Path::new("/work/docs"), Path::new("/work/notes"));
+        assert_eq!(w.doc.as_deref(), Some(Path::new("/work/notes/b.md")));
+
+        // Switching back to tab-1 restores its exact version & file_id AND updated path.
+        w.activate_tab("tab-1");
+        assert_eq!(w.doc.as_deref(), Some(Path::new("/work/notes/a.md")));
+        assert_eq!(w.version, Some(Version::of(b"alpha")));
+        assert_eq!(w.file_id, Some((1, 10)));
+        assert!(w.draft_id.is_none());
+
+        // Closing tab-2 returns its draft_id for cleanup without disturbing tab-1.
+        let removed = w.remove_tab("tab-2").unwrap();
+        assert_eq!(removed.draft_id.as_deref(), Some("draft-2"));
+        assert_eq!(w.doc.as_deref(), Some(Path::new("/work/notes/a.md")));
+        assert_eq!(w.tabs.len(), 1);
     }
 }

@@ -48,14 +48,14 @@ function startTestServer(handler) {
     const unauth = await fetch(`${srv.url}/v1/chat/completions`, { method: 'POST', body: '{}' });
     assert.equal(unauth.status, 401);
 
-    // `smart` streaming -> QuickAPI
+    // Legacy `smart` alias maps cleanly to `balanced` on QuickAPI
     const r1 = await fetch(`${srv.url}/v1/chat/completions`, {
       method: 'POST',
       headers: { authorization: 'Bearer mc-public-v1:dev1', 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'smart', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
     });
     assert.equal(r1.status, 200);
-    assert.equal(r1.headers.get('x-markcune-upstream'), 'quickapi:smart');
+    assert.equal(r1.headers.get('x-markcune-upstream'), 'quickapi:balanced');
     assert.ok((await r1.text()).includes('你好'));
 
     // Explicit `gemini-3.8-flash-c-pg` -> Gemini directly

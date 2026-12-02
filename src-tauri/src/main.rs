@@ -136,28 +136,46 @@ fn grant_startup(app: &AppHandle, label: &str, startup: &Startup) {
 }
 
 /// Opens a file or folder from outside (Finder, command line, second launch).
+/// Files prefer opening as a tab in an existing window (or activating an already-open tab).
 fn open_path(app: &AppHandle, path: PathBuf, sync_create: bool) {
     let path = files::portable_path(&absolute(&path));
     let canonical = std::fs::canonicalize(&path).ok();
     let is_dir = path.is_dir();
     let startup = if is_dir { Startup::Folder { path: path.clone() } } else { Startup::File { path: path.clone(), mode: None } };
+    let preferred_label = focused_window(app).map(|w| w.label().to_string());
 
     enum Target {
-        Focus(String),
+        FocusTab { label: String, tab_id: String },
         Ready(String),
         Pending(String),
+        QueueFile(String),
         New,
     }
     let state = app_state(app);
     let target = {
         let mut windows = state.windows.lock().unwrap();
-        let already_open = |w: &WinState| {
-            !is_dir
-                && (canonical.as_ref().is_some_and(|c| w.doc_canonical.as_ref() == Some(c))
-                    || w.doc.as_ref().is_some_and(|doc| files::same_portable_path(doc, &path)))
-        };
-        if let Some((label, _)) = windows.iter().find(|(_, w)| already_open(w)) {
-            Target::Focus(label.clone())
+        if !is_dir {
+            if let Some((label, tab_id)) = windows
+                .iter()
+                .find_map(|(label, w)| w.find_tab_by_path(canonical.as_deref(), &path).map(|tab_id| (label.clone(), tab_id)))
+            {
+                Target::FocusTab { label, tab_id }
+            } else if let Some((label, w)) = windows.iter_mut().find(|(_, w)| matches!(w.startup, Some(Startup::Empty))) {
+                w.startup = Some(startup.clone());
+                Target::Pending(label.clone())
+            } else if let Some(label) = preferred_label
+                .as_ref()
+                .filter(|label| windows.get(*label).is_some_and(|w| w.startup.is_none()))
+                .cloned()
+                .or_else(|| windows.iter().find(|(_, w)| w.startup.is_none()).map(|(label, _)| label.clone()))
+            {
+                Target::Ready(label)
+            } else if let Some((label, w)) = windows.iter_mut().next() {
+                w.queued_paths.push(path.clone());
+                Target::QueueFile(label.clone())
+            } else {
+                Target::New
+            }
         } else if let Some((label, w)) = windows.iter_mut().find(|(_, w)| matches!(w.startup, Some(Startup::Empty))) {
             w.startup = Some(startup.clone());
             Target::Pending(label.clone())
@@ -168,7 +186,10 @@ fn open_path(app: &AppHandle, path: PathBuf, sync_create: bool) {
         }
     };
     match target {
-        Target::Focus(label) => {
+        Target::FocusTab { label, tab_id } => {
+            if !tab_id.is_empty() {
+                let _ = app.emit_to(label.as_str(), "open-path", json!({ "path": path, "isDir": false, "tabId": tab_id }));
+            }
             if let Some(window) = app.get_webview_window(&label) {
                 let _ = window.unminimize();
                 let _ = window.set_focus();
@@ -178,10 +199,11 @@ fn open_path(app: &AppHandle, path: PathBuf, sync_create: bool) {
             grant_startup(app, &label, &startup);
             let _ = app.emit_to(label.as_str(), "open-path", json!({ "path": path, "isDir": is_dir }));
             if let Some(window) = app.get_webview_window(&label) {
+                let _ = window.unminimize();
                 let _ = window.set_focus();
             }
         }
-        Target::Pending(label) => grant_startup(app, &label, &startup),
+        Target::Pending(label) | Target::QueueFile(label) => grant_startup(app, &label, &startup),
         Target::New => {
             if sync_create {
                 create_window_sync(app, startup);
@@ -309,6 +331,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     ])?)?;
 
     let file = Submenu::with_items(app, "文件", true, &[
+        &item("new-tab", "新建标签页", Some("CmdOrCtrl+T"))?,
         &item("new-window", "新建窗口", Some("CmdOrCtrl+N"))?,
         &item("new-document", "在文件夹中新建文档", None)?,
         &separator()?,
@@ -327,7 +350,8 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         // One entry. The page opens the drawer; the four formats are not menu items.
         &item("export", "导出…", None)?,
         &separator()?,
-        &item("close", "关闭窗口", Some("CmdOrCtrl+W"))?,
+        &item("close", "关闭标签页", Some("CmdOrCtrl+W"))?,
+        &item("close-window", "关闭窗口", Some("CmdOrCtrl+Shift+W"))?,
     ])?;
     if !mac {
         file.append(&item("quit", "退出", Some("Alt+F4"))?)?;
@@ -387,6 +411,9 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     menu.append(&Submenu::with_id_and_items(app, tauri::menu::WINDOW_SUBMENU_ID, "窗口", true, &[
         &PredefinedMenuItem::minimize(app, Some("最小化"))?,
         &PredefinedMenuItem::maximize(app, Some("缩放"))?,
+        &separator()?,
+        &item("next-tab", "下一个标签页", Some("Ctrl+Tab"))?,
+        &item("prev-tab", "上一个标签页", Some("Ctrl+Shift+Tab"))?,
     ])?)?;
 
     // macOS wants the Help menu last. Windows and Linux have no menu bar at all — their entries
@@ -405,6 +432,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
 #[serde(rename_all = "camelCase")]
 struct InitData {
     startup: Startup,
+    queued_paths: Vec<PathBuf>,
     settings: Map<String, Value>,
     recent_files: Vec<PathBuf>,
     recent_folders: Vec<PathBuf>,
@@ -415,9 +443,15 @@ struct InitData {
 #[tauri::command]
 fn window_init(window: WebviewWindow) -> InitData {
     let app = window.app_handle();
-    let startup = with_win(app, window.label(), |w| w.startup.take()).flatten().unwrap_or(Startup::Empty);
+    let (startup, queued_paths) = with_win(app, window.label(), |w| {
+        (w.startup.take().unwrap_or(Startup::Empty), std::mem::take(&mut w.queued_paths))
+    })
+    .unwrap_or((Startup::Empty, Vec::new()));
     if let Startup::Draft { id, .. } = &startup {
-        with_win(app, window.label(), |w| w.draft_id = Some(id.clone()));
+        with_win(app, window.label(), |w| {
+            w.draft_id = Some(id.clone());
+            w.save_active_into_tabs();
+        });
     }
     #[cfg(debug_assertions)]
     test_hook::start(&window);
@@ -427,6 +461,7 @@ fn window_init(window: WebviewWindow) -> InitData {
     let store = state.store.lock().unwrap();
     InitData {
         startup,
+        queued_paths,
         // 页面只拿界面偏好。`ai.apiKey` / `voice.apiKey` 也存在 settings 里，但它们属于外壳：
         // 过滤在 Store::public_settings 一处完成，以后再加凭据也只需要改那里。
         settings: store.public_settings(),
@@ -819,17 +854,35 @@ fn openable_drop(path: &Path) -> bool {
     path.is_dir() || (path.is_file() && files::is_document(path))
 }
 
-/// A single drop uses the destination window. A batch has one window per document or folder.
+/// Dropped documents open as tabs inside the destination window; dropped folders open as workspaces.
 fn open_dropped(app: &AppHandle, label: Option<&str>, paths: Vec<PathBuf>) {
     let paths: Vec<_> = paths.into_iter().filter(|path| openable_drop(path)).collect();
-    if let (Some(label), [first]) = (label, paths.as_slice()) {
-        let is_dir = first.is_dir();
-        if is_dir {
-            files::grant_dir(app, label, first);
-        } else {
-            files::grant_named_file(app, label, first);
+    if let Some(label) = label {
+        let mut doc_paths = Vec::new();
+        let mut folder_paths = Vec::new();
+        for path in paths {
+            if path.is_dir() {
+                folder_paths.push(files::portable_path(&path));
+            } else {
+                doc_paths.push(files::portable_path(&path));
+            }
         }
-        let _ = app.emit_to(label, "open-path", json!({ "path": first, "isDir": is_dir, "dropped": true }));
+        if !doc_paths.is_empty() {
+            for path in &doc_paths {
+                files::grant_named_file(app, label, path);
+            }
+            let _ = app.emit_to(label, "open-paths", json!({ "paths": doc_paths, "dropped": true }));
+        }
+        if let [folder] = folder_paths.as_slice() {
+            if doc_paths.is_empty() {
+                files::grant_dir(app, label, folder);
+                let _ = app.emit_to(label, "open-path", json!({ "path": folder, "isDir": true, "dropped": true }));
+                return;
+            }
+        }
+        for folder in folder_paths {
+            spawn_window(app, Startup::Folder { path: folder });
+        }
         return;
     }
     for path in paths {
@@ -1093,6 +1146,7 @@ fn main() {
             ai::ai_rewrite,
             ai::ai_cancel,
             ai::ai_test,
+            ai::ai_models,
             voice::voice_status,
             voice::voice_configure,
             voice::voice_start,
@@ -1100,6 +1154,8 @@ fn main() {
             voice::voice_cancel,
             voice::voice_test,
             test_report,
+            files::activate_tab,
+            files::close_tab,
             files::read_document,
             files::write_document,
             files::check_document,

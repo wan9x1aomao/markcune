@@ -399,6 +399,27 @@ const WINDOWS_ABSOLUTE = /^(?:[a-z]:[\\/]|\\\\[^\\/]+[\\/])/i;
 const imageSources = new Map();
 const grantedImages = new Map();
 
+function decodeLocalImagePath(url) {
+  let raw = String(url ?? '').trim();
+  if (/^file:\/\//i.test(raw)) {
+    raw = raw.replace(/^file:\/\/(?:localhost)?/i, '');
+    if (/^\/[a-z]:[\\/]/i.test(raw)) raw = raw.slice(1);
+  }
+  // Drop query/hash suffixes on local file references (e.g. `assets/a.png?v=1#center`).
+  const cut = raw.search(/[?#]/);
+  if (cut > 0) raw = raw.slice(0, cut);
+  return raw
+    .split('/')
+    .map((segment) => {
+      try {
+        return decodeURIComponent(segment);
+      } catch {
+        return segment;
+      }
+    })
+    .join('/');
+}
+
 /**
  * Image paths are resolved against the document's folder for display only. Local files are
  * shown only after the shell confirms they are real images (see allow_image).
@@ -408,13 +429,9 @@ function resolveImage(url) {
     if (!app.allowRemoteImages) return REMOTE_PLACEHOLDER;
     return url.startsWith('//') ? `https:${url}` : url;
   }
-  if (IMAGE_URL_SCHEME.test(url) && !WINDOWS_ABSOLUTE.test(url)) return url;
-  let target;
-  try {
-    target = decodeURI(url);
-  } catch {
-    target = url;
-  }
+  const isFileScheme = /^file:\/\//i.test(url);
+  if (!isFileScheme && IMAGE_URL_SCHEME.test(url) && !WINDOWS_ABSOLUTE.test(url)) return url;
+  let target = decodeLocalImagePath(url);
   if (!target.startsWith('/') && !WINDOWS_ABSOLUTE.test(target)) {
     if (!app.doc.path) return url;
     target = dirname(app.doc.path) + '/' + target;
@@ -438,10 +455,12 @@ function resolveImage(url) {
 async function exportImageSource(src) {
   if (isRemoteImage(src)) {
     if (!app.allowRemoteImages) return REMOTE_PLACEHOLDER;
+    const remoteUrl = src.startsWith('//') ? `https:${src}` : src;
     try {
-      return await api.fetchRemoteImage(src.startsWith('//') ? `https:${src}` : src);
+      return await api.fetchRemoteImage(remoteUrl);
     } catch {
-      return REMOTE_PLACEHOLDER;
+      // Return the remote URL so image export can try browser CORS fallback or report failure cleanly.
+      return remoteUrl;
     }
   }
   const url = await resolveImage(src);
@@ -1727,6 +1746,7 @@ async function exportPdf() {
   await printLock.run(async () => {
     const restore = () => {
       document.documentElement.classList.remove('printing');
+      document.getElementById('print-root')?.setAttribute('aria-hidden', 'true');
       document.title = previousTitle;
     };
     try {
@@ -1734,6 +1754,7 @@ async function exportPdf() {
       if (!height) throw new Error('没有排出可打印的页面');
       // Same on-screen print tree that already printed in full on a Mac. It stays up until the
       // native panel reports that it is done, then the editor comes back by itself.
+      document.getElementById('print-root')?.removeAttribute('aria-hidden');
       document.documentElement.classList.add('printing');
       document.title = exportTitle();
       await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));

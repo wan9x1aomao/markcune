@@ -18,6 +18,57 @@ const escapeHtml = (text) =>
 /** Only plain web and mail links survive; anything else (javascript:, file:) is dropped. */
 const safeHref = (href) => (/^(https?:|mailto:|#)/i.test(href ?? '') ? href : null);
 
+/**
+ * Safely parses a pure HTML <img> snippet (optionally wrapped in simple <p>/<div>/<center>/<figure>)
+ * into sanitized image descriptors so Markdown documents using `<img src="..." width="...">` still
+ * export their illustrations without ever injecting raw HTML. Returns null for any other HTML.
+ */
+export function parseSafeHtmlImages(raw) {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed || !/<img\b/i.test(trimmed)) return null;
+  // Unwrap simple outer container tags (<p>, <div>, <center>, <figure>) repeatedly.
+  let body = trimmed;
+  for (let i = 0; i < 3; i++) {
+    const wrapped = /^<(p|div|center|figure)\b[^>]*>([\s\S]*)<\/\1>$/i.exec(body);
+    if (!wrapped) break;
+    body = wrapped[2].trim();
+  }
+  const images = [];
+  const imgPattern = /<img\b([^>]*?)\/?\s*>/gi;
+  let remainder = '';
+  let lastIndex = 0;
+  let match;
+  while ((match = imgPattern.exec(body))) {
+    remainder += body.slice(lastIndex, match.index);
+    lastIndex = imgPattern.lastIndex;
+    const attrs = match[1];
+    const readAttr = (name) => {
+      const hit = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>` + '`' + `]+))`, 'i').exec(attrs);
+      return hit ? (hit[1] ?? hit[2] ?? hit[3] ?? '') : '';
+    };
+    const src = readAttr('src').trim();
+    if (!src || /^javascript:/i.test(src)) return null;
+    const alt = readAttr('alt');
+    const rawWidth = readAttr('width').trim();
+    let width = '';
+    if (/^\d+(?:\.\d+)?$/.test(rawWidth)) width = `${rawWidth}px`;
+    else if (/^\d+(?:\.\d+)?(?:px|%)$/i.test(rawWidth)) width = rawWidth;
+    images.push({ src, alt, width });
+  }
+  remainder += body.slice(lastIndex);
+  // Only whitespace and <br> tags may sit alongside the <img> tags.
+  if (!images.length || remainder.replace(/<br\s*\/?>/gi, '').trim()) return null;
+  return images;
+}
+
+function renderSafeHtmlImgTags(images, asBlock) {
+  const tags = images.map(({ src, alt, width }) => {
+    const style = width ? ` style="width:${escapeHtml(width)}"` : '';
+    return `<img data-src="${escapeHtml(src)}" alt="${escapeHtml(alt)}"${style}>`;
+  });
+  return asBlock ? `<figure class="image">${tags.join('\n')}</figure>` : tags.join('');
+}
+
 function renderMath(value, displayMode) {
   try {
     return katex.renderToString(value, { displayMode, throwOnError: false, output: 'html' });
@@ -80,6 +131,10 @@ export async function renderDocument(doc, { image, diagram, missingImage }) {
         html += renderMath(child.attrs.value ?? child.textContent, false);
       } else if (child.type.name === 'image') {
         html += `<img data-src="${escapeHtml(child.attrs.src)}" alt="${escapeHtml(child.attrs.alt ?? '')}">`;
+      } else if (child.type.name === 'html') {
+        const raw = child.attrs.value ?? child.textContent;
+        const safeImages = parseSafeHtmlImages(raw);
+        html += safeImages ? renderSafeHtmlImgTags(safeImages, false) : escapeHtml(raw);
       } else html += inline(child);
     });
     return html;
@@ -166,9 +221,13 @@ export async function renderDocument(doc, { image, diagram, missingImage }) {
         }
         return `<table>${head.length ? `<thead>${head.join('')}</thead>` : ''}<tbody>${body.join('')}</tbody></table>`;
       }
-      case 'html':
-        // Raw HTML is shown as text in the editor too; never render it.
-        return `<p class="raw">${escapeHtml(node.attrs.value ?? node.textContent)}</p>`;
+      case 'html': {
+        const raw = node.attrs.value ?? node.textContent;
+        const safeImages = parseSafeHtmlImages(raw);
+        if (safeImages) return renderSafeHtmlImgTags(safeImages, true);
+        // Other raw HTML is shown as text in the editor too; never render it.
+        return `<p class="raw">${escapeHtml(raw)}</p>`;
+      }
       default:
         if (node.isTextblock) return `<p>${inline(node)}</p>`;
         return node.childCount ? children(node) : '';
@@ -316,8 +375,16 @@ const PRINT_CSS = `
   pointer-events: none;
   z-index: 0;
 }
+html.printing,
+html.printing body {
+  height: auto !important;
+  overflow: visible !important;
+  display: block !important;
+  background: #fff !important;
+}
 html.printing body > *:not(#print-root) { display: none !important; }
 html.printing #print-root {
+  display: block !important;
   visibility: visible !important;
   position: static !important;
   width: auto !important;

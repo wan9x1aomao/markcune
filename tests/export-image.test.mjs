@@ -127,6 +127,21 @@ const layoutOf = (blocks, width = 760) => ({ width, height: blocks.at(-1).bottom
   assert.ok(svgFn.length > 0, '找不到 svgSource');
   assert.doesNotMatch(svgFn, /viewBox|transform/, 'svgSource 不能在 SVG 内缩放/平移（WebKit 错位）');
   assert.match(svgFn, /margin-top:-\$\{part\.y\}px/, '分段偏移应使用负 margin');
+  // WebKit 的 SVGImage 在 foreignObject 里会漏画 <img> / 嵌套 <svg>，必须直接合成到 canvas。
+  assert.match(exporter, /TRANSPARENT_PIXEL/, '应将 foreignObject 中的 <img> 替换为透明占位并直接画到 canvas');
+  assert.match(exporter, /ctx\.drawImage\(item\.img, dx, dy, dw, dh\)/, '应将已解码插图直接合成到 canvas');
+
+  // HTML <img> 标签只提取安全的 src/alt/width，拒绝脚本与其他任意 HTML。
+  const { parseSafeHtmlImages } = await import('../src/export.js');
+  assert.deepEqual(parseSafeHtmlImages('<img src="assets/a.png" alt="图1" width="400">'), [
+    { src: 'assets/a.png', alt: '图1', width: '400px' },
+  ]);
+  assert.deepEqual(parseSafeHtmlImages('<p align="center"><img src="https://example.com/a.jpg" width="60%"/></p>'), [
+    { src: 'https://example.com/a.jpg', alt: '', width: '60%' },
+  ]);
+  assert.equal(parseSafeHtmlImages('<img src="javascript:alert(1)">'), null);
+  assert.equal(parseSafeHtmlImages('<script>alert(1)</script>'), null);
+  assert.equal(parseSafeHtmlImages('<div>hello <img src="a.png"></div>'), null);
 
   for (const file of ['src/image-plan.js', 'src/export-image.js', 'tests/export-image.test.mjs']) {
     assert.doesNotMatch(read(file), new RegExp('MD' + 'Pad'), `${file} 出现旧品牌名`);

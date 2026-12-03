@@ -69,7 +69,7 @@ info.dictionary()[NSPrintInfo.AttributeKey.jobSavingURL] = pdfURL
 let operation = web.printOperation(with: info)
 operation.showsPrintPanel = false
 operation.showsProgressPanel = false
-operation.canSpawnSeparateThread = false
+operation.canSpawnSeparateThread = true
 let delegate = PrintDelegate()
 let selector = #selector(PrintDelegate.printOperationDidRun(_:success:contextInfo:))
 // The print panel's run loop is not the default mode, so a normal dispatch timer never fires.

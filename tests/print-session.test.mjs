@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createPrintLock, finishNativePrint, nativePrintEnd, restoresEditor, settleImage } from '../src/print-session.js';
 
 assert.equal(nativePrintEnd('macos'), 'print-finished');
@@ -112,5 +113,14 @@ const startedAt = Date.now();
 await settleImage({ decode: () => new Promise(() => {}) }, 40);
 assert.ok(Date.now() - startedAt < 1000, 'a hung image must not wait out the export');
 await settleImage({ decode: () => Promise.reject(new Error('broken')) }, 1000);
+
+// macOS WKWebView's _WKPrintingView requires canSpawnSeparateThread(true); setting false
+// stalls/breaks PDF pagination on macOS.
+const printMac = readFileSync(new URL('../src-tauri/src/print_mac.rs', import.meta.url), 'utf8');
+assert.match(printMac, /setCanSpawnSeparateThread\(true\)/, 'macOS print_mac.rs must keep canSpawnSeparateThread(true)');
+assert.doesNotMatch(printMac, /setCanSpawnSeparateThread\(false\)/, 'macOS print_mac.rs must not disable separate print thread');
+
+const exportJs = readFileSync(new URL('../src/export.js', import.meta.url), 'utf8');
+assert.match(exportJs, /html\.printing,\s*html\.printing body\s*\{[\s\S]*overflow:\s*visible\s*!important/, 'html.printing must relax html/body overflow');
 
 console.log('print session ok');

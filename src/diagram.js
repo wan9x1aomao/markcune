@@ -20,7 +20,7 @@ export async function renderMermaid(code, theme = 'auto', { htmlLabels = true } 
       theme: wanted,
       securityLevel: 'strict',
       suppressErrorRendering: true,
-      ...(htmlLabels ? {} : { htmlLabels: false, flowchart: { htmlLabels: false } }),
+      ...(htmlLabels ? {} : { htmlLabels: false, flowchart: { htmlLabels: false }, class: { htmlLabels: false }, state: { htmlLabels: false } }),
     });
     current = key;
   }

@@ -7,8 +7,11 @@
 //!
 //! AppKit's `runOperationModalForWindow:delegate:didRunSelector:contextInfo:` returns
 //! immediately and later sends `printOperationDidRun:success:contextInfo:`. `success` is false
-//! when the user cancels or closes the panel. `canSpawnSeparateThread` stays false, so page
-//! generation is done before that callback and the on-screen print tree is still in place.
+//! when the user cancels or closes the panel. `canSpawnSeparateThread` MUST stay true (matching
+//! WebKit's default and wry): `WKWebView`'s `_WKPrintingView` coordinates with the WebContent
+//! process via main-thread callbacks during pagination, so forcing `false` stalls or produces
+//! empty/corrupt PDFs on macOS. AppKit still invokes `didRunSelector` only after page generation
+//! finishes, so the on-screen print tree stays in place until printing/saving is complete.
 
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -106,8 +109,9 @@ fn start(webview: &tauri::webview::PlatformWebview, app: AppHandle, label: Strin
         return Err("这个系统版本不能打印".into());
     }
     let operation: Retained<NSPrintOperation> = unsafe { view.printOperationWithPrintInfo(&NSPrintInfo::sharedPrintInfo()) };
-    // Leave page generation on this thread so the callback is not early.
-    operation.setCanSpawnSeparateThread(false);
+    // WKWebView's _WKPrintingView requires a separate print thread so main-thread WebContent IPC
+    // can run during pagination; didRunSelector still fires only after the operation finishes.
+    operation.setCanSpawnSeparateThread(true);
     let delegate = PrintDelegate::new(mtm, app, label);
     let delegate_ref = unsafe { &*Retained::as_ptr(&delegate).cast::<AnyObject>() };
     HELD.with(|held| held.borrow_mut().push(delegate));

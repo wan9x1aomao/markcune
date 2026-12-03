@@ -334,6 +334,11 @@ pub fn read_document(window: WebviewWindow, path: PathBuf, tab_id: Option<String
         }
     }
     let real = authorize(app, window.label(), &real)?;
+    // A remembered non-symlink document (recent/pinned) should also allow local relative images
+    // beside it, matching File > Open without weakening symlink folder isolation.
+    if !linked {
+        grant_named_file(app, window.label(), &path);
+    }
     let bytes = std::fs::read(&real).map_err(|e| describe(&e))?;
     let content = String::from_utf8(bytes).map_err(|_| "文件不是 UTF-8 编码的文本".to_string())?;
     let id = file_identity(&real);

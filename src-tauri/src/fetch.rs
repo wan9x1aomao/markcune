@@ -492,6 +492,17 @@ async fn fetch_limited(
     permit: &HashSet<String>,
     proxy: Option<reqwest::Proxy>,
 ) -> Result<Download, Failure> {
+    fetch_limited_with_accept(url, limit, timeout, permit, proxy, None).await
+}
+
+async fn fetch_limited_with_accept(
+    url: &str,
+    limit: u64,
+    timeout: Duration,
+    permit: &HashSet<String>,
+    proxy: Option<reqwest::Proxy>,
+    accept: Option<&str>,
+) -> Result<Download, Failure> {
     let mut current = reqwest::Url::parse(url).map_err(|_| Failure::Message("这不是一个有效的链接".into()))?;
     if !matches!(current.scheme(), "http" | "https") {
         return Err(Failure::Message("只支持 http 和 https 链接".into()));
@@ -500,8 +511,11 @@ async fn fetch_limited(
         let host = current.host_str().ok_or_else(|| Failure::Message("这个链接没有主机名".into()))?;
         let addr = pin_host(host, socket_port(&current), permit)?;
         let client = hop_client(host, addr, timeout, proxy.clone())?;
-        let response = client
-            .get(current.clone())
+        let mut request = client.get(current.clone());
+        if let Some(value) = accept {
+            request = request.header(reqwest::header::ACCEPT, value);
+        }
+        let response = request
             .send()
             .await
             .map_err(|error| Failure::Message(friendly(&error)))?;
@@ -847,8 +861,15 @@ pub async fn fetch_remote_image(url: String) -> Result<String, String> {
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("只支持 http 和 https 图片".into());
     }
-    let payload = download_limited(parsed.as_str(), MAX_EMBED, IMAGE_TIMEOUT, &HashSet::new())
-        .await
+    let payload = fetch_limited_with_accept(
+        parsed.as_str(),
+        MAX_EMBED,
+        IMAGE_TIMEOUT,
+        &HashSet::new(),
+        None,
+        Some("image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"),
+    )
+    .await
         .map_err(|error| match error {
             Failure::NeedPrivate(_) => "这张图片在本机或局域网上，没有随文件下载".into(),
             other => other.message(),

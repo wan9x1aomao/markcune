@@ -10,6 +10,10 @@ const REMOTE_TIMEOUT = 8000;
 const XHTML = 'http://www.w3.org/1999/xhtml';
 const HOST_ATTRIBUTE = 'data-export-image-host';
 const BLOCKS = new Set(['image', 'image-block', 'hr', 'table', 'math_inline', 'code_block']);
+// 1x1 transparent PNG used as a zero-weight placeholder inside <foreignObject> once the real
+// decoded <img> has been measured and scheduled for direct canvas compositing.
+const TRANSPARENT_PIXEL =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
 
 export const EMPTY_MESSAGE = '文档是空的，没有可导出的内容';
 
@@ -118,7 +122,40 @@ function fitWide(article) {
   }
 }
 
-/** Lays the article out in a hidden shadow tree: its height and where each top-level block sits. */
+function settleElementImage(img) {
+  const loaded = img.complete
+    ? Promise.resolve()
+    : new Promise((resolve) => {
+        img.addEventListener('load', resolve, { once: true });
+        img.addEventListener('error', resolve, { once: true });
+      });
+  return loaded.then(() => img.decode?.().catch(() => {}));
+}
+
+function clipRoundedRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+/**
+ * Lays the article out in a hidden shadow tree: its height, each top-level block, and every
+ * illustration (<img> and Mermaid <svg>) measured for direct canvas compositing.
+ *
+ * WebKit's SVGImage frequently drops or fails to decode <img> / nested <svg> elements inside a
+ * <foreignObject> data URL (leaving blank space of the right size). Recording each illustration's
+ * exact laid-out rect, swapping it for a transparent placeholder inside <foreignObject>, and
+ * drawing the decoded image directly onto the output canvas eliminates that class of blank boxes
+ * and keeps the <foreignObject> SVG tiny even on photo-heavy documents.
+ */
 async function measure(article, css, serialize) {
   const host = document.createElement('div');
   host.setAttribute(HOST_ATTRIBUTE, '');
@@ -131,14 +168,84 @@ async function measure(article, css, serialize) {
   document.body.appendChild(host);
   try {
     await document.fonts.ready;
-    await Promise.all([...article.querySelectorAll('img')].map((img) => img.decode?.().catch(() => {})));
+    await Promise.all([...article.querySelectorAll('img')].map(settleElementImage));
     fitWide(article);
+    const html = article.outerHTML;
     const box = article.getBoundingClientRect();
     const blocks = [...article.children].map((child) => {
       const rect = child.getBoundingClientRect();
       return { top: rect.top - box.top, bottom: rect.bottom - box.top };
     });
-    return { height: Math.ceil(box.height), blocks, markup: serialize(article) };
+
+    // Measure all images and diagrams BEFORE mutating any DOM node so layout never shifts mid-pass.
+    const imgEntries = [];
+    for (const img of article.querySelectorAll('img')) {
+      const src = img.getAttribute('src');
+      if (!src || !img.naturalWidth || !img.naturalHeight) continue;
+      const rect = img.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) continue;
+      const radius = parseFloat(getComputedStyle(img).borderTopLeftRadius) || 0;
+      imgEntries.push({ img, src, rect, radius });
+    }
+
+    const svgEntries = [];
+    for (const svg of article.querySelectorAll('figure.diagram svg')) {
+      const rect = svg.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) continue;
+      const fontFamily = getComputedStyle(svg).fontFamily;
+      svgEntries.push({ svg, rect, fontFamily });
+    }
+
+    const overlays = [];
+    for (const { img, src, rect, radius } of imgEntries) {
+      try {
+        const decoded = await loadImage(src);
+        await decoded.decode?.().catch(() => {});
+        overlays.push({
+          x: rect.left - box.left,
+          y: rect.top - box.top,
+          width: rect.width,
+          height: rect.height,
+          radius,
+          img: decoded,
+        });
+        // Preserve exact layout dimensions while removing large base64 payloads from <foreignObject>.
+        img.style.width = `${rect.width}px`;
+        img.style.height = `${rect.height}px`;
+        img.style.visibility = 'hidden';
+        img.setAttribute('src', TRANSPARENT_PIXEL);
+      } catch {
+        // Leave in <foreignObject> as fallback if direct load fails.
+      }
+    }
+
+    for (const { svg, rect, fontFamily } of svgEntries) {
+      try {
+        const clone = svg.cloneNode(true);
+        if (!clone.getAttribute('xmlns')) clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+        clone.setAttribute('width', String(rect.width));
+        clone.setAttribute('height', String(rect.height));
+        if (fontFamily && !clone.style.fontFamily) clone.style.fontFamily = fontFamily;
+        const svgUrl = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(serialize(clone));
+        const decoded = await loadImage(svgUrl);
+        await decoded.decode?.().catch(() => {});
+        if (decoded.naturalWidth > 0 && decoded.naturalHeight > 0) {
+          overlays.push({
+            x: rect.left - box.left,
+            y: rect.top - box.top,
+            width: rect.width,
+            height: rect.height,
+            radius: 0,
+            img: decoded,
+          });
+          svg.style.visibility = 'hidden';
+        }
+      } catch {
+        // Leave inline in <foreignObject> as fallback.
+      }
+    }
+
+    return { height: Math.ceil(box.height), blocks, markup: serialize(article), html, overlays };
   } finally {
     host.remove();
   }
@@ -189,13 +296,14 @@ function svgSource(css, markup, width, scale, part) {
   };
 }
 
-async function rasterize(source, passes, marks) {
+async function rasterize(source, passes, marks, overlays = [], part = { y: 0, height: Infinity }, scale = 1) {
+  const img = await loadImage(source.url);
+  await img.decode?.().catch(() => {});
   let canvas;
   for (let pass = 0; pass < passes; pass++) {
-    const img = await loadImage(source.url);
-    await img.decode?.().catch(() => {});
     await frame();
     await frame();
+    if (canvas) canvas.width = 0;
     canvas = document.createElement('canvas');
     canvas.width = source.outWidth;
     canvas.height = source.outHeight;
@@ -203,6 +311,22 @@ async function rasterize(source, passes, marks) {
     ctx.fillStyle = '#fff';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    // Composite measured illustrations and diagrams directly onto the canvas so WebKit's
+    // SVGImage <foreignObject> subresource decoder cannot leave blank image boxes.
+    for (const item of overlays) {
+      if (item.y + item.height <= part.y || item.y >= part.y + part.height) continue;
+      const dx = item.x * scale;
+      const dy = (item.y - part.y) * scale;
+      const dw = item.width * scale;
+      const dh = item.height * scale;
+      ctx.save();
+      if (item.radius > 0) {
+        clipRoundedRect(ctx, dx, dy, dw, dh, Math.min(item.radius * scale, dw / 2, dh / 2));
+        ctx.clip();
+      }
+      ctx.drawImage(item.img, dx, dy, dw, dh);
+      ctx.restore();
+    }
     // A block taller than one image is cut through; a faint dashed line marks where it continues.
     ctx.strokeStyle = '#c5c9d2';
     ctx.setLineDash([8, 6]);
@@ -253,13 +377,13 @@ export async function buildImage(doc, { image, diagram, limits = {} } = {}) {
   const css = documentCss() + imageRules() + (math ? await katexCss() : '');
   const serialize = (node) => stripControls(new XMLSerializer().serializeToString(node));
   const layout = await measure(element, css, serialize);
-  const html = element.outerHTML;
+  const html = layout.html;
 
   let scope = { ...LIMITS, ...limits };
   let plan;
   for (let attempt = 0; ; attempt++) {
     plan = planImage({ width: PAGE_WIDTH, height: layout.height, blocks: layout.blocks }, scope);
-    if (plan.tooLong) return { parts: [], scale: plan.scale, reduced: false, failed, tooLong: true, html, layout };
+    if (plan.tooLong) return { parts: [], scale: plan.scale, reduced: false, failed, tooLong: true, html, layout: { height: layout.height, blocks: layout.blocks } };
     const tallest = Math.max(...plan.parts.map((part) => part.height));
     if (canvasWorks(Math.round(PAGE_WIDTH * plan.scale), Math.ceil(tallest * plan.scale))) break;
     if (attempt >= 2) throw new Error(CANVAS_MESSAGE);
@@ -273,8 +397,8 @@ export async function buildImage(doc, { image, diagram, limits = {} } = {}) {
       const marks = [];
       if (part.hardCut) marks.push(Math.floor(source.outHeight) - 1);
       if (i > 0 && plan.parts[i - 1].hardCut) marks.push(0);
-      // Fonts and pictures inside an SVG image can be missing from the first frame (WebKit): draw twice.
-      parts.push(await rasterize(source, math || element.querySelector('img') ? 2 : 1, marks));
+      // Webfonts (KaTeX) inside an SVG image can miss the first frame on WebKit: draw twice.
+      parts.push(await rasterize(source, math ? 2 : 1, marks, layout.overlays, part, plan.scale));
     }
   } catch (error) {
     if (error?.name === 'SecurityError') throw new Error(TAINT_MESSAGE);

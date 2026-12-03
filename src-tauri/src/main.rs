@@ -566,6 +566,7 @@ async fn pick_image(window: WebviewWindow) -> Option<PathBuf> {
         .and_then(|p| p.into_path().ok());
     if let Some(path) = &path {
         if let Some(real) = files::image_target(path) {
+            files::grant_file(window.app_handle(), window.label(), &real);
             with_win(window.app_handle(), window.label(), |w| w.pending_image = Some(real));
         }
     }

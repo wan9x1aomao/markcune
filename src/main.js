@@ -8,7 +8,7 @@ import { installReview } from './ai-review.js';
 import { installAiActions, skillCommands } from './ai-skills.js';
 import { installSourceAiActions, sourceSkillCommands } from './ai-source.js';
 import { openAiSettings } from './ai-settings.js';
-import { COMMANDS } from './commands.js';
+import { COMMANDS, loadTypewriter } from './commands.js';
 import { paletteCommands } from './discovery.js';
 import { createHints } from './hints.js';
 import { openHelp } from './help.js';
@@ -310,6 +310,24 @@ function hideBanner() {
   smoothCaret?.refresh(true);
 }
 
+// Dismiss only the notice. The snapshot, deadline, undo stack and close
+// guard all remain live. Conflict and write-error banners have no dismiss button.
+function showDeletionBanner(message, actions) {
+  showBanner(message, actions);
+  if (!typewriter?.isActive()) return;
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.className = 'icon-button tw-dismiss-deletion';
+  close.title = '关闭提示';
+  close.setAttribute('aria-label', '关闭删除提示');
+  close.innerHTML = icons.close;
+  close.addEventListener('click', () => {
+    hideBanner();
+    app.editor?.focus();
+  });
+  els.banner.querySelector('.buttons').append(close);
+}
+
 function clearDeletionGuard({ hide = true } = {}) {
   if (app.deletionGuard) clearTimeout(app.deletionGuard.timer);
   app.deletionGuard = null;
@@ -330,7 +348,7 @@ function holdDestructiveSave(content, deletion) {
     void save();
   }, DESTRUCTIVE_SAVE_DELAY);
   app.deletionGuard = guard;
-  showBanner(`检测到大段删除，约 ${deletion.removed.toLocaleString('zh-CN')} 字，自动保存将在 5 秒后继续。`, [
+  showDeletionBanner(`检测到大段删除，约 ${deletion.removed.toLocaleString('zh-CN')} 字，自动保存将在 5 秒后继续。`, [
     [
       '撤销这次删除',
       () => {
@@ -569,6 +587,12 @@ async function mountEditor(content, position) {
   els.editorRoot.replaceChildren();
   els.sourcePane.replaceChildren();
 
+  // A restored tab, file association or large-document preference can
+  // request a different view even when no toolbar button was pressed.
+  if (typewriter?.isActive()) {
+    app.mode = 'rich';
+    app.split = app.automaticReader = false;
+  }
   const source = app.mode === 'source';
   const reading = app.mode === 'reader';
   const wasReading = document.body.classList.contains('reader');
@@ -622,6 +646,7 @@ async function mountEditor(content, position) {
   if (typed.replaceSnapshot) app.doc.snapshot = null;
   performance.mark('mdpad:mount-serialized');
   app.editor = editor;
+  typewriter?.editorChanged();
   if (typed.pending) app.pending = true;
   // Selection AI button works in both Rich Mode and Source Mode (CodeMirror).
   app.aiActions?.destroy();
@@ -633,7 +658,8 @@ async function mountEditor(content, position) {
         : null;
   app.review?.();
   app.review = editor.kind === 'rich' ? installReview(editor.view) : null;
-  editor.setPosition(position);
+  if (typewriter?.isActive()) typewriter.restore(editor, position);
+  else editor.setPosition(position);
   updateWordCount();
   refreshOutline();
   findbar.refresh();
@@ -774,14 +800,14 @@ async function writeNow(force) {
       app.doc.saved = content;
       app.doc.snapshot = snapshot;
       app.hasDraftContent = false;
-      clearDeletionGuard({ hide: false });
+      clearDeletionGuard({ hide: !!app.deletionGuard && typewriter?.isActive() });
       setStatus('idle');
     } else {
       app.doc.draftId = await api.draftWrite(content);
       app.doc.saved = content;
       app.doc.snapshot = snapshot;
       app.hasDraftContent = true;
-      clearDeletionGuard({ hide: false });
+      clearDeletionGuard({ hide: !!app.deletionGuard && typewriter?.isActive() });
       setStatus(app.pending ? 'saving' : 'draft');
     }
   } catch (error) {
@@ -858,7 +884,7 @@ async function saveAs() {
   else await sidebar.refreshDirs([dirname(result.path)]);
   await sidebar.setActive(result.path);
   // The document has a home on disk now; pinning is the feature people miss at exactly this point.
-  if (untitled) {
+  if (untitled && !typewriter?.isActive()) {
     hints.once('hintSavedSeen', '已保存到磁盘。常用文件可以在 ⋯ 菜单里「置顶此文件」，固定到左侧。');
   }
   return true;
@@ -888,6 +914,9 @@ function rememberPosition() {
 }
 
 async function setRoot(path, { quiet = false } = {}) {
+  // A single document in the typewriter must not open its parent as a
+  // workspace, add a recent folder or replace an existing folder on exit.
+  if (typewriter?.isActive()) return;
   app.root = path;
   app.documents = null;
   await api.setRoot(path);
@@ -895,7 +924,7 @@ async function setRoot(path, { quiet = false } = {}) {
   if (app.doc.path) await sidebar.setActive(app.doc.path);
   // A folder tree just appeared for the first time: that is the one moment the outline is worth
   // explaining. `quiet` keeps this out of save-as, where the tree is a side effect.
-  if (!quiet) hints.once('hintFolderSeen', '文件夹已打开。右上角的「大纲」能列出所有章节，点一下直接跳过去。');
+  if (!quiet && !typewriter?.isActive()) hints.once('hintFolderSeen', '文件夹已打开。右上角的「大纲」能列出所有章节，点一下直接跳过去。');
 }
 
 /** Shows the progress bar while `task` runs, unless it finishes quickly. */
@@ -948,7 +977,7 @@ async function mountTabState(tab) {
   if (tab.status === 'conflict') {
     showConflict(tab.conflictReason ?? 'changed');
   } else if (tab.deletionGuard) {
-    showBanner('检测到大段删除，自动保存已暂停。', [
+    showDeletionBanner('检测到大段删除，自动保存已暂停。', [
       ['立即保存', () => { if (app.deletionGuard) { app.deletionGuard.approved = true; void save(); } }],
     ]);
     setStatus(tab.status, tab.statusDetail);
@@ -1176,8 +1205,9 @@ async function openFileNow(path, keepRoot, requestedMode) {
 }
 
 async function openFolder(path) {
+  if (typewriter?.isActive()) return;
   path ??= await api.pickFolder();
-  if (!path) return;
+  if (!path || typewriter?.isActive()) return;
   await setRoot(path);
   if (!app.settings.sidebar) setPanel('sidebar', true);
 }
@@ -1359,7 +1389,7 @@ async function renameCurrent() {
 // Modes, panels and focus
 
 async function setMode(mode, split) {
-  if (!app.editor) return;
+  if (!app.editor || typewriter?.isActive()) return;
   const previous = app.editor;
   if (mode === 'reader') {
     if (app.pending) await save();
@@ -1375,7 +1405,7 @@ async function setMode(mode, split) {
   const content = (mode === 'source' || mode === 'reader') && unchanged
     ? app.doc.raw
     : await previous.getMarkdownAsync(snapshot);
-  if (app.editor !== previous) return;
+  if (app.editor !== previous || typewriter?.isActive()) return;
   if (app.revision !== revision) return toast('文档刚有新的输入，请再切换一次。');
   const pane = app.mode === 'source' ? els.sourcePane : els.richPane;
   const ratio = pane.scrollTop / Math.max(1, pane.scrollHeight - pane.clientHeight);
@@ -1397,7 +1427,7 @@ async function setMode(mode, split) {
   if (mode !== 'reader') {
     const editor = app.editor;
     requestAnimationFrame(() => {
-      if (app.editor !== editor) return;
+      if (app.editor !== editor || typewriter?.isActive()) return;
       const heading = previous.kind === 'reader' && editor.headings().find((item) => item.text === position.heading);
       if (heading) editor.scrollToHeading(heading);
       else next.scrollTop = ratio * (next.scrollHeight - next.clientHeight);
@@ -1439,16 +1469,22 @@ function glide(change) {
 }
 
 const isReader = () => app.mode === 'reader';
-const sidebarVisible = () => (isReader() ? app.readerSidebar : app.settings.sidebar !== false);
+// Resolve visibility without persisting changes to the user's normal dock.
+let typewriter;
+// The layout controller applies once before the optional module resolves.
+const panelsEnabled = () => !(typewriter?.isActive() ?? Boolean(loadTypewriter));
+const sidebarVisible = () => panelsEnabled() && (isReader() ? app.readerSidebar : app.settings.sidebar !== false);
+const outlineVisible = () => panelsEnabled() && !!app.settings.outline;
 
 function applyPanels() {
   document.body.classList.toggle('sidebar-hidden', !sidebarVisible());
-  document.body.classList.toggle('outline-open', !!app.settings.outline);
+  document.body.classList.toggle('outline-open', outlineVisible());
   panelLayout.apply();
   smoothCaret?.refresh(true);
 }
 
 function setPanel(name, visible) {
+  if (typewriter?.isActive()) return;
   const position = app.editor?.getPosition();
   const editor = app.editor;
   if (name === 'sidebar' && isReader()) {
@@ -1545,13 +1581,13 @@ document.addEventListener('mousemove', (event) => {
 
 let outlineTimer;
 function scheduleOutline() {
-  if (!app.settings.outline) return;
+  if (!outlineVisible()) return;
   clearTimeout(outlineTimer);
   outlineTimer = setTimeout(refreshOutline, 300);
 }
 
 function refreshOutline() {
-  if (!app.settings.outline || !app.editor) return;
+  if (!outlineVisible() || !app.editor) return;
   app.headings = app.editor.headings();
   outline.update(app.headings, app.editor.activeHeading(app.headings));
 }
@@ -1575,7 +1611,7 @@ let scrollFrame;
 function onScroll(pane) {
   cancelAnimationFrame(scrollFrame);
   scrollFrame = requestAnimationFrame(() => {
-    if (app.settings.outline && app.editor) outline.setActive(app.editor.activeHeading(app.headings));
+    if (outlineVisible() && app.editor) outline.setActive(app.editor.activeHeading(app.headings));
     if (app.preview && pane === els.sourcePane) {
       const ratio = pane.scrollTop / Math.max(1, pane.scrollHeight - pane.clientHeight);
       els.richPane.scrollTop = ratio * (els.richPane.scrollHeight - els.richPane.clientHeight);
@@ -1822,7 +1858,7 @@ const actions = {
     openSettings({
       settings: app.settings,
       setPanel,
-      layout: panelLayout,
+      layout: typewriter?.isActive() ? null : panelLayout,
       layoutExpanded,
       run,
       voice: voiceBridge,
@@ -1856,7 +1892,7 @@ const actions = {
   'check-update': () => updater.check(false),
   changelog: () => api.openUrl(CHANGELOG_URL),
   website: () => api.openUrl(HOMEPAGE_URL),
-  help: () => openHelp({ run, onClose: () => app.editor?.focus() }),
+  help: () => openHelp({ run, commands: availableCommands(), onClose: () => app.editor?.focus() }),
   licenses: () => openLicenses({ onClose: () => app.editor?.focus() }),
   // Handled by the shell (native menu items on macOS).
   'zoom-in': () => api.nativeAction('zoom-in'),
@@ -1878,7 +1914,12 @@ for (const id of ['bold', 'italic', 'strikethrough', 'inline-code', 'undo', 'red
 
 const readerEditingActions = new Set(['save', 'save-as', 'rename', 'tidy', 'bold', 'italic', 'strikethrough', 'inline-code', 'undo', 'redo']);
 
+function availableCommands() {
+  return typewriter?.isActive() ? COMMANDS.filter(c => typewriter.allows(c.id)) : COMMANDS;
+}
+
 function run(id) {
+  if (typewriter?.isActive() && !typewriter.allows(id)) return;
   if (app.mode === 'reader' && readerEditingActions.has(id)) return;
   actions[id]?.();
 }
@@ -1892,14 +1933,14 @@ function showPalette(mode) {
   openPalette({
     mode,
     commands: [
-      ...paletteCommands(run),
+      ...paletteCommands(run, availableCommands()),
       // Rewrite skills live here in both Rich Mode and Source Mode.
       ...(mode === 'all' && ai.available() && app.editor?.kind === 'rich' ? skillCommands(app.editor.view) : []),
       ...(mode === 'all' && ai.available() && app.editor?.kind === 'source' ? sourceSkillCommands(app.editor.view) : []),
     ],
     recent: app.recentFiles.filter((p) => !samePath(p, app.doc.path)).slice(0, 8).map(fileItem),
     files: async () => {
-      if (!app.root) return [];
+      if (typewriter?.isActive() || !app.root) return [];
       app.documents ??= await api.listDocuments(app.root).catch(() => []);
       return app.documents.map(fileItem);
     },
@@ -1912,14 +1953,14 @@ function showMore(anchor) {
     return { label: command.title, hint: formatKeys(command.keys), checked, run: () => run(id) };
   };
   // Without a native menu bar (Windows, Linux), file actions live here too.
+  const writing = typewriter?.isActive();
   const fileItems = isMac
-    ? []
+    ? (writing ? [item('new-tab'), item('open-file'), 'separator'] : [])
     : [
         item('new-tab'),
         item('new-window'),
         item('open-file'),
-        item('open-source-file'),
-        item('open-folder'),
+        ...(writing ? [] : [item('open-source-file'), item('open-folder')]),
         item('open-from-url'),
         item('quick-open'),
         'separator',
@@ -1939,14 +1980,17 @@ function showMore(anchor) {
       item('replace'),
       item('tidy'),
       'separator',
-      item('toggle-source', app.mode === 'source' && !app.split),
-      item('toggle-split', app.split),
+      ...(writing ? [] : [
+        item('toggle-source', app.mode === 'source' && !app.split),
+        item('toggle-split', app.split),
+      ]),
       item('toggle-focus', app.focus),
+      ...(loadTypewriter ? [item('toggle-typewriter', typewriter.isActive())] : []),
       'separator',
       { label: '导出…', run: () => run('export') },
       'separator',
       item('reveal'),
-      ...(app.doc.path
+      ...(!writing && app.doc.path
         ? [
             isPinned(app.doc.path)
               ? item('unpin-file')
@@ -2002,13 +2046,17 @@ tabBar = createTabBar(els.tabbar, {
   },
   onRetrySave: () => {
     if (app.status === 'error') saveNow();
+  else if (app.deletionGuard && els.banner.hidden && els.banner.querySelector('.tw-dismiss-deletion')) {
+    els.banner.hidden = false;
+    smoothCaret?.refresh(true);
+  }
   },
   revealLabel: isMac ? '在访达中显示' : '在资源管理器中显示',
   hasClosedTabs: () => app.closedTabs.length > 0,
 });
 const panelLayout = createPanelLayout({
   getSettings: () => app.settings,
-  isVisible: name => (name === 'sidebar' ? sidebarVisible() : !!app.settings[name]),
+  isVisible: name => (name === 'sidebar' ? sidebarVisible() : outlineVisible()),
   persist: preferences => api.setSetting('panelLayout', preferences),
   setPanel,
   beforeChange: () => app.editor ? { editor: app.editor, position: app.editor.getPosition() } : null,
@@ -2017,6 +2065,33 @@ const panelLayout = createPanelLayout({
 });
 const findbar = createFindbar($('findbar'), { getEditor: () => app.editor });
 smoothCaret = installSmoothCaret({ getEditor: () => app.editor });
+if (loadTypewriter) {
+  const { createTypewriterMode, sourceCaret } = await loadTypewriter();
+  typewriter = createTypewriterMode({
+    panes: els.panes,
+    getEditor: () => app.editor,
+    onLayout: () => smoothCaret.refresh(true),
+    onToggle: () => {
+      applyPanels();
+      refreshOutline();
+    },
+    syncNative: (active) => {
+      api.nativeAction(active ? 'typewriter-on' : 'typewriter-off').catch(() => {});
+    },
+  });
+  actions['toggle-typewriter'] = async () => {
+    if (!app.editor) return;
+    if (!typewriter.isActive() && currentMode() !== 'rich') {
+      const tab = app.activeTabId;
+      const mapCaret = sourceCaret(app.editor);
+      await setMode('rich', false);
+      if (app.activeTabId !== tab || app.editor?.kind !== 'rich' || typewriter.isActive()) return;
+      if (mapCaret) typewriter.restore(app.editor, mapCaret(app.editor));
+    }
+    typewriter.toggle();
+  };
+  actions['theme-toggle'] = () => typewriter.isActive() ? typewriter.toggleLamp() : toggleTheme();
+}
 const updater = createUpdater($('update-banner'), {
   api,
   toast,
@@ -2057,6 +2132,10 @@ document.querySelector('#empty-state .empty-icon').innerHTML = icons.file;
 $('exit-focus').addEventListener('click', () => setFocus(false));
 els.status.addEventListener('click', () => {
   if (app.status === 'error') saveNow();
+  else if (app.deletionGuard && els.banner.hidden && els.banner.querySelector('.tw-dismiss-deletion')) {
+    els.banner.hidden = false;
+    smoothCaret?.refresh(true);
+  }
 });
 
 document.addEventListener('keydown', (event) => {
@@ -2066,19 +2145,24 @@ document.addEventListener('keydown', (event) => {
 });
 
 const dropOverlay = $('drop-overlay');
+function unsupportedDrop() {
+  toast(typewriter?.isActive() ? '支持拖入 Markdown 或纯文本文稿。' : '支持拖入 Markdown、纯文本文件或文件夹。');
+}
 function showDrop(hint) {
+  const writing = typewriter?.isActive();
+  if (writing && hint?.folders) hint = { ...hint, folders: false };
   const message = hint?.folders && hint?.files ? '松开打开文件和文件夹'
     : hint?.folders ? '松开打开文件夹'
     : hint?.files ? '松开打开文档'
     : hint?.images && app.mode === 'rich' ? '松开插入图片'
-    : hint?.generic ? '松开打开文件或文件夹'
-    : hint ? '请拖入 Markdown、纯文本文件或文件夹' : '';
+    : hint?.generic ? (writing ? '松开打开文档' : '松开打开文件或文件夹')
+    : hint ? (writing ? '请拖入 Markdown 或纯文本文稿' : '请拖入 Markdown、纯文本文件或文件夹') : '';
   dropOverlay.querySelector('.drop-message').textContent = message;
   dropOverlay.classList.toggle('unsupported', !!hint && !hint.generic && !hint.files && !hint.folders && (!hint.images || app.mode !== 'rich'));
   dropOverlay.hidden = !message;
 }
 api.on('file-drop-hover', showDrop);
-api.on('file-drop-unsupported', () => toast('支持拖入 Markdown、纯文本文件或文件夹。'));
+api.on('file-drop-unsupported', unsupportedDrop);
 api.on('file-drop-images', (images) => {
   if (app.mode !== 'rich') return toast('切到编辑模式后可拖入图片。');
   const editor = app.editor?.view;
@@ -2110,7 +2194,7 @@ document.addEventListener('drop', (event) => {
       files.every((file) => file.type.startsWith('image/')))) return;
   event.preventDefault();
   event.stopPropagation();
-  toast('支持拖入 Markdown、纯文本文件或文件夹。');
+  unsupportedDrop();
 }, true);
 document.addEventListener('dragover', (event) => event.preventDefault());
 
@@ -2118,6 +2202,7 @@ api.on('menu', run);
 api.on('open-path', ({ path, isDir, tabId }) => {
   showDrop(null);
   if (tabId && app.tabs.some((tab) => tab.id === tabId)) return switchToTab(tabId);
+  if (isDir && typewriter?.isActive()) return unsupportedDrop();
   return isDir ? openFolder(path) : openFile(path);
 });
 api.on('open-paths', ({ paths }) => {
@@ -2248,7 +2333,10 @@ sidebar.setPinned(app.pinned);
 await api.activateTab(app.activeTabId).catch(() => {});
 const startup = init.startup;
 if (startup.kind === 'file') await openFile(startup.path, { mode: startup.mode });
-else if (startup.kind === 'folder') await setRoot(startup.path);
+else if (startup.kind === 'folder') {
+  if (typewriter?.isActive()) toast('打字机模式下请直接打开文稿。');
+  else await setRoot(startup.path);
+}
 if (startup.kind === 'draft') {
   app.doc.draftId = startup.id;
   app.hasDraftContent = true;

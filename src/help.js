@@ -11,7 +11,7 @@ const isMac = navigator.userAgent.includes('Mac');
 // bar nor a visible button, so F1 is the one thing worth spelling out.
 const REOPEN = isMac ? '也可以随时在菜单栏「帮助」里打开。' : '也可以随时按 F1 打开。';
 
-export function openHelp({ run, onClose } = {}) {
+export function openHelp({ run, onClose, commands } = {}) {
   document.querySelector('.overlay.help-overlay')?.remove();
   const overlay = document.createElement('div');
   overlay.className = 'overlay help-overlay';
@@ -26,7 +26,7 @@ export function openHelp({ run, onClose } = {}) {
     </div>`;
   const host = overlay.querySelector('.help-groups');
 
-  for (const group of helpGroups()) {
+  for (const group of helpGroups(commands)) {
     const section = document.createElement('section');
     section.className = 'help-group';
     const heading = document.createElement('h3');

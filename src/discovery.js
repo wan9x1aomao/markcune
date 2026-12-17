@@ -19,8 +19,8 @@ export const COMMON_COMMANDS = [
 const isCommon = (command) => COMMON_COMMANDS.includes(command.id);
 
 /** Palette items: the fields `openPalette` understands, plus `common` for the empty-query grouping. */
-export function paletteCommands(run) {
-  return COMMANDS.map((command) => ({
+export function paletteCommands(run, commands = COMMANDS) {
+  return commands.map((command) => ({
     title: command.title,
     hint: formatKeys(command.keys),
     keywords: command.keywords ?? '',
@@ -37,9 +37,9 @@ const rank = (title) => {
 };
 
 /** [{ title, commands }] — every command exactly once, in its group. */
-export function helpGroups() {
+export function helpGroups(commands = COMMANDS) {
   const groups = new Map();
-  for (const command of COMMANDS) {
+  for (const command of commands) {
     const title = command.group ?? '其他';
     if (!groups.has(title)) groups.set(title, []);
     groups.get(title).push(command);

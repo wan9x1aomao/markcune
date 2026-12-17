@@ -67,6 +67,8 @@ pub struct WinState {
     pub active_tab: Option<String>,
     /// Set by the page while closing needs its attention (unsaved edits or a draft).
     pub close_guard: bool,
+    /// Only set by the optional typewriter in this window.
+    pub typewriter: bool,
     pub zoom: Option<f64>,
     pub watcher: Option<notify::RecommendedWatcher>,
     /// Canonical directories this window may list, create and rename inside.

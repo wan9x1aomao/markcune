@@ -11,6 +11,8 @@ export default defineConfig(({ mode }) => {
   base: './',
   clearScreen: false,
   define: { 'import.meta.env.VITE_MARKCUNE_SITE_URL': JSON.stringify(origin) },
+  // Discover the reader worker dependency before the first switch to reading mode.
+  optimizeDeps: { include: ['marked'] },
   server: { port: 1420, strictPort: true },
   build: {
     outDir: '../dist',

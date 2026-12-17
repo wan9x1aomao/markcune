@@ -6,6 +6,11 @@
 // browser tests: a command missing either is a feature nobody can discover.
 
 const isMac = navigator.userAgent.includes('Mac');
+// The editor starts in its normal view. A build can opt out of the optional
+// desk entirely, including its photographs and the native menu entry.
+const typewriterEnabled = import.meta.env?.VITE_TYPEWRITER_ON !== 'false';
+// Keep the dynamic import beside its build flag so Vite omits the machine assets entirely.
+export const loadTypewriter = typewriterEnabled ? () => import('./typewriter.js') : null;
 
 export const COMMANDS = [
   // ---- 文件
@@ -52,6 +57,9 @@ export const COMMANDS = [
   { id: 'toggle-source', group: '显示', title: '源码模式', keys: 'Mod+/', keywords: '源码 source markdown 原文' },
   { id: 'toggle-split', group: '显示', title: '分屏预览', keys: 'Mod+Alt+/', keywords: '分屏 split 预览 preview' },
   { id: 'toggle-focus', group: '显示', title: '专注模式', keys: 'F8', keywords: '专注 focus 沉浸 无干扰' },
+  ...(typewriterEnabled ? [
+    { id: 'toggle-typewriter', group: '显示', title: '打字机模式', keys: 'Mod+Shift+Y', keywords: '打字机 typewriter 纸张 键盘 圣诞夜 故宫红 复古绿 机械 音效' },
+  ] : []),
   { id: 'toggle-sidebar', group: '显示', title: '文件列表', keys: 'Mod+Shift+L', keywords: '文件列表 sidebar 侧栏 面板' },
   { id: 'toggle-outline', group: '显示', title: '大纲', keys: 'Mod+Shift+T', keywords: '大纲 outline 目录 章节' },
   { id: 'theme-toggle', group: '显示', title: '切换浅色 / 深色', keys: 'Mod+Shift+D', keywords: '主题 深色 浅色 dark light 外观' },

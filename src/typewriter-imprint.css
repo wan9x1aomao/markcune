@@ -1,0 +1,39 @@
+body.typewriter-mode .pane ::highlight(tw-imprint-start) {
+  color: transparent;
+  text-shadow: none;
+}
+body.typewriter-mode .tw-imprint {
+  position: absolute;
+  opacity: 0;
+  z-index: 2;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+  white-space: pre;
+  transform-origin: 50% 70%;
+  -webkit-text-stroke: .027em currentColor;
+  text-shadow: .01em .018em 0 color-mix(in srgb, currentColor 44%, transparent), 0 .07em .06em #2c140e29;
+}
+.tw-imprint::after { content: attr(data-glyph); }
+body.typewriter-mode .pane[data-tw-printing] > :is(.cm-editor, #editor) {
+  -webkit-mask-image: linear-gradient(to top, transparent var(--tw-strike-mask), #000 var(--tw-strike-mask));
+  mask-image: linear-gradient(to top, transparent var(--tw-strike-mask), #000 var(--tw-strike-mask));
+}
+body.typewriter-mode .pane[data-tw-printing] :is(.cm-cursor, .prosemirror-virtual-cursor) { visibility: hidden; }
+body.typewriter-mode .pane[data-tw-printing] [contenteditable] { caret-color: transparent !important; }
+.tw-print-row, .tw-printed {
+  position: absolute;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+  white-space: pre;
+}
+.tw-print-row { inset: 0; z-index: 2; }
+.tw-printed::after { content: attr(data-glyph); }
+.tw-print-caret {
+  position: absolute;
+  width: 1.5px;
+  background: var(--tw-text);
+  animation: tw-contact-caret 100ms ease-out;
+}
+@keyframes tw-contact-caret { from { opacity: 0; } to { opacity: 1; } }

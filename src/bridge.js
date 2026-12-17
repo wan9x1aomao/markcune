@@ -2,6 +2,11 @@
 import { convertFileSrc, invoke, isTauri } from '@tauri-apps/api/core';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 
+// Opt-in sandbox for trying the typewriter without the desktop shell. Stripped in release builds.
+if (import.meta.env.DEV && !window.__TAURI_INTERNALS__ && new URLSearchParams(location.search).has('typewriter')) {
+  await import('./typewriter-preview.js');
+}
+
 export { isTauri };
 export const appWindow = getCurrentWebviewWindow();
 

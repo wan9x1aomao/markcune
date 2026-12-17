@@ -297,6 +297,22 @@ fn handle_menu(app: &AppHandle, id: &str) {
 async fn native_action(window: WebviewWindow, id: String) {
     let app = window.app_handle();
     match id.as_str() {
+        "typewriter-on" | "typewriter-off" if option_env!("VITE_TYPEWRITER_ON") != Some("false") => {
+            let writing = id == "typewriter-on";
+            with_win(app, window.label(), |w| w.typewriter = writing);
+            // The macOS menu is shared. Drag-and-drop follows its target window.
+            #[cfg(target_os = "macos")]
+            {
+                static WRITING: AtomicBool = AtomicBool::new(false);
+                if window.is_focused().unwrap_or(false) && WRITING.load(Ordering::Relaxed) != writing {
+                    if let Ok(menu) = menu_for_mode(app, writing) {
+                        if app.set_menu(menu).is_ok() {
+                            WRITING.store(writing, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+        }
         "new-window" => spawn_window(app, Startup::Empty),
         "quit" => quit(app),
         "zoom-in" | "zoom-out" | "zoom-reset" => zoom(app, &window, &id),
@@ -310,6 +326,10 @@ async fn native_action(window: WebviewWindow, id: String) {
 /// The native menu bar, used on macOS only.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
+    menu_for_mode(app, false)
+}
+
+fn menu_for_mode(app: &AppHandle, writing: bool) -> tauri::Result<Menu<Wry>> {
     let mac = cfg!(target_os = "macos");
     let item = |id: &str, text: &str, accelerator: Option<&str>| MenuItem::with_id(app, id, text, true, accelerator);
     let separator = || PredefinedMenuItem::separator(app);
@@ -333,11 +353,21 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let file = Submenu::with_items(app, "文件", true, &[
         &item("new-tab", "新建标签页", Some("CmdOrCtrl+T"))?,
         &item("new-window", "新建窗口", Some("CmdOrCtrl+N"))?,
-        &item("new-document", "在文件夹中新建文档", None)?,
+    ])?;
+    if !writing {
+        file.append(&item("new-document", "在文件夹中新建文档", None)?)?;
+    }
+    file.append_items(&[
         &separator()?,
         &item("open-file", "打开文件…", Some("CmdOrCtrl+O"))?,
-        &item("open-source-file", "以源码打开…", None)?,
-        &item("open-folder", "打开文件夹…", Some("CmdOrCtrl+Shift+O"))?,
+    ])?;
+    if !writing {
+        file.append_items(&[
+            &item("open-source-file", "以源码打开…", None)?,
+            &item("open-folder", "打开文件夹…", Some("CmdOrCtrl+Shift+O"))?,
+        ])?;
+    }
+    file.append_items(&[
         &item("open-from-url", "从链接打开…", None)?,
         &item("quick-open", "快速打开…", Some("CmdOrCtrl+P"))?,
         &separator()?,
@@ -389,14 +419,26 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         &item("tidy", "一键整理格式", Some("CmdOrCtrl+Alt+L"))?,
     ])?)?;
 
-    menu.append(&Submenu::with_items(app, "显示", true, &[
-        &item("toggle-reader", "阅读模式", None)?,
-        &item("toggle-source", "源码模式", Some("CmdOrCtrl+/"))?,
-        &item("toggle-split", "分屏预览", Some("CmdOrCtrl+Alt+/"))?,
-        &item("toggle-focus", "专注模式", Some("F8"))?,
-        &separator()?,
-        &item("toggle-sidebar", "文件列表", Some("CmdOrCtrl+Shift+L"))?,
-        &item("toggle-outline", "大纲", Some("CmdOrCtrl+Shift+T"))?,
+    let view = Submenu::new(app, "显示", true)?;
+    if !writing {
+        view.append_items(&[
+            &item("toggle-reader", "阅读模式", None)?,
+            &item("toggle-source", "源码模式", Some("CmdOrCtrl+/"))?,
+            &item("toggle-split", "分屏预览", Some("CmdOrCtrl+Alt+/"))?,
+        ])?;
+    }
+    view.append(&item("toggle-focus", "专注模式", Some("F8"))?)?;
+    if option_env!("VITE_TYPEWRITER_ON") != Some("false") {
+        view.append(&item("toggle-typewriter", "打字机模式", Some("CmdOrCtrl+Shift+Y"))?)?;
+    }
+    view.append(&separator()?)?;
+    if !writing {
+        view.append_items(&[
+            &item("toggle-sidebar", "文件列表", Some("CmdOrCtrl+Shift+L"))?,
+            &item("toggle-outline", "大纲", Some("CmdOrCtrl+Shift+T"))?,
+        ])?;
+    }
+    view.append_items(&[
         &item("theme-toggle", "浅色 / 深色", Some("CmdOrCtrl+Shift+D"))?,
         &item("command-palette", "命令面板…", Some("CmdOrCtrl+K"))?,
         &separator()?,
@@ -405,7 +447,8 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         &item("zoom-out", "缩小", Some("CmdOrCtrl+-"))?,
         &separator()?,
         &item("fullscreen", "切换全屏幕", Some(if mac { "Ctrl+Cmd+F" } else { "F11" }))?,
-    ])?)?;
+    ])?;
+    menu.append(&view)?;
 
     #[cfg(target_os = "macos")]
     menu.append(&Submenu::with_id_and_items(app, tauri::menu::WINDOW_SUBMENU_ID, "窗口", true, &[
@@ -873,6 +916,15 @@ fn open_dropped(app: &AppHandle, label: Option<&str>, paths: Vec<PathBuf>) {
                 files::grant_named_file(app, label, path);
             }
             let _ = app.emit_to(label, "open-paths", json!({ "paths": doc_paths, "dropped": true }));
+        }
+        if !folder_paths.is_empty()
+            && option_env!("VITE_TYPEWRITER_ON") != Some("false")
+            && with_win(app, label, |w| w.typewriter).unwrap_or(false)
+        {
+            if doc_paths.is_empty() {
+                let _ = app.emit_to(label, "file-drop-unsupported", ());
+            }
+            return;
         }
         if let [folder] = folder_paths.as_slice() {
             if doc_paths.is_empty() {
